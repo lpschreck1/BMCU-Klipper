@@ -2201,7 +2201,9 @@ class BMCUManager(object):
 
     U1_COIL_ASSIST_MM = 25.0          # Head turn while the raised pressure holds
     U1_COIL_ASSIST_PRESSURE_PCT = 95.0  # firmware maximum (default target 82)
-    U1_COIL_ASSIST_SETTLE_S = 1.5     # pressure build-up before the gears turn
+    # No wait for the pressure to build before the gears turn: a tip pressed into
+    # gears that stand still is the stall this retry exists for (2026-12-01).
+    U1_COIL_ASSIST_SETTLE_S = 0.0
     U1_COIL_ASSIST_HEAD_MM = 25.0     # Head extruder turns meanwhile, to grip
     U1_COIL_ASSIST_HEAD_SPEED = 180.0  # mm/min
 
@@ -2212,8 +2214,9 @@ class BMCUManager(object):
         (FEED_DISTANCE) switches to the same pressure hold once the buffer reaches
         about 80 %, so on 2026-11-27 the old assist fed -1.2 mm and timed out. The
         target itself (CONFIG_LOAD_PRESSURE_PCT, 75..95, default 82) can be raised
-        in RAM. So: raise it to U1_COIL_ASSIST_PRESSURE_PCT, hold BEFORE_ON_USE
-        while the Head extruder turns slowly, then restore it. BMCU sends nothing
+        in RAM. So: raise it to U1_COIL_ASSIST_PRESSURE_PCT and start the hold
+        (BEFORE_ON_USE) as the Head extruder starts turning slowly, then restore
+        it. BMCU sends nothing
         while the Head moves (printer-critical motion); the firmware holds the
         higher pressure on its own. Returns the mm BMCU fed."""
         key = protocol.CONFIG_LOAD_PRESSURE_PCT
@@ -2227,9 +2230,9 @@ class BMCUManager(object):
                 device.config_set(key, float(self.U1_COIL_ASSIST_PRESSURE_PCT))
                 raised = True
             device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
-            # let the hold build the higher pressure before the gears turn
-            self.reactor.pause(self.reactor.monotonic() +
-                               self.U1_COIL_ASSIST_SETTLE_S)
+            if self.U1_COIL_ASSIST_SETTLE_S > 0.0:
+                self.reactor.pause(self.reactor.monotonic() +
+                                   self.U1_COIL_ASSIST_SETTLE_S)
             device.refresh()
             logging.info(
                 'BMCU %s Channel %d load pressure %s%% (was %.0f%%), buffer %s%%; '
@@ -13386,8 +13389,18 @@ class BMCUManager(object):
                     device.status['motion'][channel],
                     snapshot.get('physical_detected'), snapshot.get('source'),
                     snapshot.get('enabled'))
-            if self._u1_has_authoritative_entry_sensor(endpoint):
-
+            # Snapmaker U1: the pressure hold starts only once the hotend is
+            # ready, right before the Head extruder turns for the bite. Holding it
+            # through the M109 wait pressed the tip into gears that stood still,
+            # and a tip flattened or wedged there was often never gripped once
+            # they turned (loads stopping just short of the gears, 2026-11-26 and
+            # 2026-12-01). Loads went in when the gears were already turning as
+            # the tip arrived.
+            u1_hold_at_bite = bool(
+                self._u1_has_authoritative_entry_sensor(endpoint) and
+                not detached_source_handoff)
+            if (self._u1_has_authoritative_entry_sensor(endpoint) and
+                    not u1_hold_at_bite):
                 self._set_u1_foreground_load_motion(
                     device, channel, protocol.MOTION_BEFORE_ON_USE)
             if not generic_contract:
@@ -13395,6 +13408,9 @@ class BMCUManager(object):
                     endpoint, 'ensure_bite_ready', material,
                     load_temperature_profile)
             if self._u1_has_authoritative_entry_sensor(endpoint):
+                if u1_hold_at_bite:
+                    self._set_u1_foreground_load_motion(
+                        device, channel, protocol.MOTION_BEFORE_ON_USE)
                 u1_pressure_evidence = self._wait_u1_firmware_pressure_hold(
                     device, channel, endpoint, timeout_s,
                     arrival_evidence=arrival)

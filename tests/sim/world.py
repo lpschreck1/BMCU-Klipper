@@ -79,6 +79,8 @@ class Source(object):
         self.present = False          # filament detected at the outlet
         self.assisting = False        # its motor follows the head (see gear_move)
         self.buffer_slack_mm = 0.0    # filament stored in a compressed buffer (BufferSlack)
+        self.wedge_prone = False      # WedgeOnStillGears fault
+        self.pressed_still_s = 0.0    # time held against gears that stood still
 
     # positions along this source's path
     @property
@@ -127,6 +129,7 @@ class Head(object):
         self.sensor_stuck = None       # SensorStuck fault: forced value
         self.extruded_mm = 0.0         # total flow out of the nozzle
         self.last_grip_at = None
+        self.last_turn_at = None       # last forward turn of the gears
 
 
 class World(object):
@@ -306,6 +309,8 @@ class World(object):
         mm = float(mm)
         if self.frozen:
             return 0.0, 0.0
+        if mm > 0:
+            item.last_turn_at = self.now
         if mm > 0 and not item.heater.can_extrude():
             raise WorldError('extrude below %.0f C' % MIN_EXTRUDE_TEMP)
         candidates = [s for s in item.sources if s.past(s.sensor_p)]

@@ -429,12 +429,43 @@ class FakeFirmware(object):
                                      P.MOTION_ON_USE) or
                  (self.op is not None and self.op.channel == ch and
                   self.op.type != P.OP_CHANNEL_RETRACT)) and not held)
+        for ch in range(4):
+            self._step_wedge(ch, dt)
         op = self.op
         if op is not None and not self.silent:
             self._step_op(op, dt)
         for ch in range(4):
             self._step_motion(ch, dt)
         self._step_buffers(dt)
+
+    # MODEL (WedgeOnStillGears): the pressure hold pushes the tip from the Head
+    # sensor up to the gears. If they stand still, it is pressed into them; after
+    # WEDGE_AFTER_S it is wedged or flattened and the gears miss it once they turn.
+    # Turning gears catch a tip as it arrives. (2026-12-01: loads stalled short of
+    # the gears even at 95 % pressure, and went in when the Head was already
+    # extruding as the filament got there.)
+    WEDGE_AFTER_S = 2.0
+
+    def _step_wedge(self, ch, dt):
+        source = self.source(ch)
+        if not getattr(source, 'wedge_prone', False):
+            return
+        if (self.motion[ch] != P.MOTION_BEFORE_ON_USE or source.tip is None or
+                not source.past(source.sensor_p) or source.in_gears or
+                source.quality != 'good'):
+            source.pressed_still_s = 0.0
+            return
+        head = self.world.heads[source.head]
+        turning = (head.last_turn_at is not None and
+                   self.world.now - head.last_turn_at <= max(0.25, 2 * dt))
+        if turning:
+            source.pressed_still_s = 0.0
+            return
+        source.pressed_still_s += dt
+        if source.pressed_still_s >= self.WEDGE_AFTER_S:
+            self.world._apply(source, source.gears_p - source.tip)
+            source.quality = 'deformed'
+            self.world.log('%s tip wedged in still gears' % source.name)
 
     def _step_op(self, op, dt):
         ch = op.channel

@@ -452,6 +452,53 @@ class WeakPressureAssistTest(unittest.TestCase):
         self.assertEqual(out.state, 'complete', out.messages)
 
 
+class GearsTurnAsTheTipArrivesTest(unittest.TestCase):
+    """2026-12-01 on the printer: bmcu0 Channel 1 stopped short of Head 3's gears
+    and stayed there at 95 % pressure, the buffer fully compressed. Loads went in
+    when the Head was already extruding as the filament arrived. BMCU used to start
+    its pressure hold at the Head sensor, then wait for the hotend (M109) with the
+    tip pressed into gears that stood still. The hold now starts as the gears turn."""
+
+    def sim(self):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.WedgeOnStillGears('bmcu0'))
+        sim.inject(F.GcodeLine('PRINT_START'), F.WedgeOnStillGears('bmcu1'))
+        return sim
+
+    def test_loads_without_a_pause(self):
+        sim = self.sim()
+        self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+        self.assertEqual(sim.tool_changes, sim.planned_tool_changes())
+        self.assertFalse(any('wedged' in e[1] for e in sim.world.events),
+                         sim.world.events)
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_holding_through_the_heat_up_wedges_it(self):
+        # the old order: the hold starts at the Head sensor, before M109
+        real = E.SnapmakerU1Endpoint.ensure_bite_ready
+        def hold_first(endpoint, *args, **kwargs):
+            manager = endpoint.manager
+            target = getattr(manager, '_wedge_test_target', None)
+            for dev in manager.devices:
+                if target is not None and dev.name == target[0]:
+                    dev.set_motion(target[1], M.protocol.MOTION_BEFORE_ON_USE)
+            return real(endpoint, *args, **kwargs)
+        orig_set = M.BMCUManager._set_phase
+        def track(self, device, phase, channel=None):
+            self._wedge_test_target = (
+                (device.name, channel) if phase == 'PREPARE_BITE' else None)
+            return orig_set(self, device, phase, channel=channel)
+        sim = self.sim()
+        sim.start()
+        with mock.patch.object(E.SnapmakerU1Endpoint, 'ensure_bite_ready', hold_first), \
+                mock.patch.object(M.BMCUManager, '_set_phase', track):
+            state = sim.run_until_stopped()
+        self.assertEqual(state, 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        self.assertTrue(any('wedged' in e[1] for e in sim.world.events))
+
+
 class TrimThenResumeTest(unittest.TestCase):
     """2026-11-26 on the printer: after the load failed, the user trimmed the tip and
     pressed Resume, and BMCU did not feed it again: the recovery only checked the

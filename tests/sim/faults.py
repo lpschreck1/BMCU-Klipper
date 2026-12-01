@@ -435,6 +435,25 @@ class WeakPressure(Fault):
         sim.world.sources[self.source].weak_pressure = False
 
 
+class WedgeOnStillGears(Fault):
+    """2026-12-01, bmcu0 Channel 1 into Head 3: the tip stopped short of the gears
+    and stayed there at 95 % pressure with the buffer fully compressed, while
+    loads went in when the Head was already extruding as the filament arrived.
+    Pressed into gears that stand still, the tip wedges and they miss it."""
+    name = 'wedge_on_still_gears'
+
+    def __init__(self, source):
+        self.source = source
+
+    def apply(self, sim):
+        sim.world.sources[self.source].wedge_prone = True
+
+    def clear(self, sim):
+        source = sim.world.sources[self.source]
+        source.wedge_prone = False
+        source.quality = 'good'
+
+
 class BufferSlack(Fault):
     """The channel's buffer is compressed (seen at 82 % after a load on the real
     printer, 2026-11-26): the next ``mm`` the head pulls come out of the buffer and
