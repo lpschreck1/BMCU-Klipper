@@ -271,7 +271,9 @@ class World(object):
         # gears; only the gears turning (gear_move) carry it on to the nozzle. Without
         # this, a background SEND_OUT to a parked head pushed the tip to the nozzle.
         if source.tip is not None and mm > 0:
-            room = max(0.0, source.gears_p - source.tip)
+            # (WeakPressure: at the default target the tip stops 3 mm short)
+            stop = source.gears_p - (3.0 if getattr(source, 'held', False) else 0.0)
+            room = max(0.0, stop - source.tip)
             if mm > room:
                 moved = self._apply(source, room) if room > 0 else 0.0
                 source.stalled = True

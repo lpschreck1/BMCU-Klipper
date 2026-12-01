@@ -431,6 +431,16 @@ class WeakPressureAssistTest(unittest.TestCase):
         self.assertEqual(state, 'paused')
         self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
 
+    def test_without_raising_the_pressure_target_it_pauses(self):
+        # 2026-11-27: the firmware never pushes past its target, so the old assist
+        # (a FEED_DISTANCE at the default 82 %) fed -1.2 mm and timed out
+        sim = self.sim()
+        with mock.patch.object(M.BMCUManager, 'U1_COIL_ASSIST_PRESSURE_PCT', 82.0):
+            sim.start()
+            state = sim.run_until_stopped()
+        self.assertEqual(state, 'paused')
+        self.assertIn('raised its load pressure', sim.print_stats.message)
+
     def test_a_clog_still_pauses_and_says_to_push_by_hand(self):
         sim = make_sim(self, plan=[[0], [4], [5], [3]],
                        spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})

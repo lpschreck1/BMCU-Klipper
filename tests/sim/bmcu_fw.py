@@ -416,14 +416,19 @@ class FakeFirmware(object):
         for ch in range(4):
             source = self.source(ch)
             # MODEL (WeakPressure): a path with more drag holds the tip short of the
-            # gears against the BEFORE_ON_USE pressure hold; a feed op pushes harder
-            held = (self.motion[ch] == P.MOTION_BEFORE_ON_USE and
-                    getattr(source, 'weak_pressure', False))
+            # gears against the default pressure hold (82 %); the firmware never
+            # pushes harder than its load pressure target, in a send-out either,
+            # but a target raised to 90 % or more gets it into the gears
+            held = (getattr(source, 'weak_pressure', False) and
+                    self.config[P.CONFIG_LOAD_PRESSURE_PCT] < 90.0 and
+                    (self.motion[ch] in (P.MOTION_SEND_OUT, P.MOTION_BEFORE_ON_USE) or
+                     (self.op is not None and self.op.channel == ch)))
+            source.held = held
             source.assisting = (
                 (self.motion[ch] in (P.MOTION_SEND_OUT, P.MOTION_BEFORE_ON_USE,
-                                     P.MOTION_ON_USE) and not held) or
-                (self.op is not None and self.op.channel == ch and
-                 self.op.type != P.OP_CHANNEL_RETRACT))
+                                     P.MOTION_ON_USE) or
+                 (self.op is not None and self.op.channel == ch and
+                  self.op.type != P.OP_CHANNEL_RETRACT)) and not held)
         op = self.op
         if op is not None and not self.silent:
             self._step_op(op, dt)

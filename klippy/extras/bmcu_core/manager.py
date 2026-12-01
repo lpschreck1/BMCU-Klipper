@@ -2199,36 +2199,57 @@ class BMCUManager(object):
             self._critical_motion_active or
             self._critical_motion_depth)
 
-    U1_COIL_ASSIST_MM = 25.0          # BMCU push past its pressure target
-    U1_COIL_ASSIST_CONTACT_PCT = 92   # stop once the buffer is this compressed
+    U1_COIL_ASSIST_MM = 25.0          # Head turn while the raised pressure holds
+    U1_COIL_ASSIST_PRESSURE_PCT = 95.0  # firmware maximum (default target 82)
+    U1_COIL_ASSIST_SETTLE_S = 1.5     # pressure build-up before the gears turn
     U1_COIL_ASSIST_HEAD_MM = 25.0     # Head extruder turns meanwhile, to grip
     U1_COIL_ASSIST_HEAD_SPEED = 180.0  # mm/min
 
     def _u1_push_into_turning_gears(self, device, channel, endpoint):
-        """Load the buffer spring against the gears, then turn the gears.
+        """Press the tip harder into the gears while they turn.
 
-        BMCU may not talk to the BMCU while the Head moves (printer-critical
-        motion), so the push cannot run while the gears turn. Instead BMCU feeds
-        until the buffer is compressed to U1_COIL_ASSIST_CONTACT_PCT (as the user
-        did by pressing the buffer in, 2026-11-26), which leaves the spring pushing
-        the tip, and only then turns the Head extruder slowly so the gears take it.
-        Returns the mm BMCU fed."""
-        device.set_motion(channel, protocol.MOTION_IDLE)
+        The firmware never pushes past its load pressure target: a send-out
+        (FEED_DISTANCE) switches to the same pressure hold once the buffer reaches
+        about 80 %, so on 2026-11-27 the old assist fed -1.2 mm and timed out. The
+        target itself (CONFIG_LOAD_PRESSURE_PCT, 75..95, default 82) can be raised
+        in RAM. So: raise it to U1_COIL_ASSIST_PRESSURE_PCT, hold BEFORE_ON_USE
+        while the Head extruder turns slowly, then restore it. BMCU sends nothing
+        while the Head moves (printer-critical motion); the firmware holds the
+        higher pressure on its own. Returns the mm BMCU fed."""
+        key = protocol.CONFIG_LOAD_PRESSURE_PCT
+        previous = float(device.motion_config.get(key, 82.0) or 82.0)
+        raised = False
         device.refresh()
         before = float(device.status['meters'][channel])
-        op_id = device.start_feed_distance(
-            channel, self.U1_COIL_ASSIST_MM, self.U1_COIL_ASSIST_CONTACT_PCT, 10000)
-        result = self._wait_feed_operation(device, op_id, 12.0, endpoint)
+        try:
+            if (self._load_pressure_runtime_supported(device) and
+                    previous < self.U1_COIL_ASSIST_PRESSURE_PCT):
+                device.config_set(key, float(self.U1_COIL_ASSIST_PRESSURE_PCT))
+                raised = True
+            device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
+            # let the hold build the higher pressure before the gears turn
+            self.reactor.pause(self.reactor.monotonic() +
+                               self.U1_COIL_ASSIST_SETTLE_S)
+            device.refresh()
+            logging.info(
+                'BMCU %s Channel %d load pressure %s%% (was %.0f%%), buffer %s%%; '
+                'turning the %s extruder %.0f mm',
+                device.name, channel + 1,
+                ('%.0f' % self.U1_COIL_ASSIST_PRESSURE_PCT) if raised else
+                'unchanged at %.0f' % previous, previous,
+                device.status['buffer_pct'][channel], endpoint.name,
+                self.U1_COIL_ASSIST_HEAD_MM)
+            endpoint.extrude(self.U1_COIL_ASSIST_HEAD_MM,
+                             self.U1_COIL_ASSIST_HEAD_SPEED)
+        finally:
+            if raised:
+                try:
+                    device.config_set(key, previous)
+                except Exception:
+                    logging.exception('BMCU %s could not restore load pressure '
+                                      '%.0f%%', device.name, previous)
         device.refresh()
-        pushed = (float(device.status['meters'][channel]) - before) * 1000.0
-        logging.info(
-            'BMCU %s Channel %d fed %.1f mm until the buffer read %s%% (%s); '
-            'turning the %s extruder %.0f mm',
-            device.name, channel + 1, pushed, device.status['buffer_pct'][channel],
-            (result or {}).get('reason', 'done'), endpoint.name,
-            self.U1_COIL_ASSIST_HEAD_MM)
-        endpoint.extrude(self.U1_COIL_ASSIST_HEAD_MM, self.U1_COIL_ASSIST_HEAD_SPEED)
-        return pushed
+        return (float(device.status['meters'][channel]) - before) * 1000.0
 
     def _u1_drive_to_coil(self, device, channel, endpoint, material, baseline,
                           threshold, remaining_mm=None):
@@ -2343,9 +2364,10 @@ class BMCUManager(object):
         if baseline is None or threshold is None:
             raise exc
         logging.info(
-            'BMCU %s Channel %d did not reach the %s gears; turning the Head and '
-            'pushing %.0f mm past the pressure target, then checking again',
-            device.name, channel + 1, endpoint.name, self.U1_COIL_ASSIST_MM)
+            'BMCU %s Channel %d did not reach the %s gears; raising the load '
+            'pressure to %.0f%% while the Head turns, then checking again',
+            device.name, channel + 1, endpoint.name,
+            self.U1_COIL_ASSIST_PRESSURE_PCT)
         try:
             evidence = self._u1_drive_to_coil(
                 device, channel, endpoint, material, baseline, threshold,
@@ -2358,11 +2380,12 @@ class BMCUManager(object):
             except Exception:
                 pass
             raise EndpointError(
-                '%s BMCU also pushed up to %.0f mm past its pressure target and '
-                'turned the gears, without success: check the tip of %s Channel %d '
-                '(trim it if bent) and that the nozzle is clear, then Resume, and '
-                'BMCU will feed it again' % (
-                    str(exc), self.U1_COIL_ASSIST_MM, device.name, channel + 1))
+                '%s BMCU also raised its load pressure to %.0f%% and turned the '
+                'gears, without success: check the tip of %s Channel %d (trim it '
+                'if bent) and that the nozzle is clear, then Resume, and BMCU will '
+                'feed it again' % (
+                    str(exc), self.U1_COIL_ASSIST_PRESSURE_PCT, device.name,
+                    channel + 1))
         logging.info(
             'BMCU %s Channel %d loaded after the assist push (%.1f mm)',
             device.name, channel + 1, evidence.get('assist_push_mm', 0.0))
