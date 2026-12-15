@@ -5,12 +5,14 @@ F1-F4 came from plan 1 (M1-M7); F5 onwards from plan 2 (`docs/dev/SIMULATOR_PLAN
 Bugs and gaps the simulator exposed in `klippy/extras/bmcu_core/`. The simulator work itself
 did not fix them (plan section 7: a bug is an `expectedFailure` test plus a row here).
 
-**Status (2026-12-15): F1-F24 are all fixed.** F1-F4 in `ed4381b`; F5-F24 on the
+**Status (2026-12-15): F1-F24 are fixed; F25 is open.** F1-F4 in `ed4381b`; F5-F24 on the
 `claude-fixes` branch (merged into `simulator`), some found by the simulator (F1-F14) and some
 first seen on the real printer and then reproduced here (F15-F24). The tests that were
 `expectedFailure` are now ordinary regression tests, and most have a negative control that
 switches the fix off. The table keeps each bug's original description. Still open:
 
+* **F25**: a Resume within about 8 s of re-inserting filament is refused once (RFID reader
+  still scanning); the second Resume works. Found by replaying the printer's 2026-12-01 log.
 * **F13, the 5.6 minutes**: the message is fixed, but Snapmaker's own extrude test still
   retries for about 5 minutes before the print pauses.
 * **Not modelled** (see "Coverage gaps"), so findings there would be invisible.
@@ -67,6 +69,7 @@ the source; **medium** = plausible on a printer but the physical trigger is mode
 | F24 | fixed in claude-fixes (`u1_hold_at_bite`, `U1_COIL_ASSIST_SETTLE_S = 0`) | Real printer, 2026-12-01 01:17 UTC: bmcu0 Channel 1 into Head 3 failed the coil check (path_delta 15), the 95 % assist (269) and the Resume recovery (99); the user: loads go in when the Head is already extruding as the filament reaches the gears | Not weak pressure (F20's diagnosis): at 95 % the buffer read 94–95 % and the encoder moved -0.8 mm, so the tip was pressed hard against something. BMCU started the BEFORE_ON_USE pressure hold at the Head sensor and then waited for the hotend (M109), pressing the tip into gears that stood still; the F20 assist likewise built pressure for 1.5 s before turning them. The hold now starts right before the bite, once the hotend is ready, and the assist turns the gears as the pressure starts | `manager.py` PREPARE_BITE, `_u1_push_into_turning_gears` | medium: fits the user's observation and the full buffer; not yet seen on the printer | `GearsTurnAsTheTipArrivesTest` (new `WedgeOnStillGears` fault; negative control holds through the heat-up) |
 
 **Simulator model changes (2026-11-26).** The stock runout pause is now modelled: a Head switch that opens while printing (or the motion sensor using up `detection_length`) queues `PAUSE IS_RUNOUT=1`, which runs after the command in progress, as `filament_switch_sensor.RunoutHelper` does. A Head whose switch is open at print start gets the stock 0.2 mm fast runout. The extruder position the sensor reads is now signed (a retract moves it back), and re-selecting the active Head takes 0.1 s, as on the real U1; the F14 tests set it back to 1 s, which the race needs.
+| F25 | open | Real printer, 2026-12-01 (`klippy.log.10`, 01:24:14-01:24:22): a head fails its coil check at print start, the user pulls the filament out of the Head and pushes it back in, and presses Resume within about 8 s | The first Resume is refused with Snapmaker's `e2 not edit filament` (the log shows `BMCU could not prepare the paused Head for resume` and a traceback `U1 RFID detector did not become idle for head 2`, while the reader repeats `Activate M1 card err` every 1.3 s). A second Resume 7 s later works. The user sees one failed Resume for no visible reason. | Snapmaker clears a head's filament info when the filament leaves the sensor and re-reads the RFID card for about 8 s after it comes back. `endpoints.py` `_wait_native_filament_quiescent()` (~l.2706) gives up after `u1_rfid_quiesce_timeout` (3.0 s, allowed up to 10.0), `manager.py` `_prepare_u1_resume_projection()` logs the exception and carries on without the info, and Snapmaker's `INNER_CHECK_AND_RELOAD_FILAMENT_INFO` refuses. | high (real log, the traceback and the timeline match; the 8 s scan is the modelled number, from that log) | `Incident12RfidScanAfterInsertTest.test_resume_right_after_the_reinsert_is_not_refused` (expectedFailure), with `test_resume_once_the_scan_has_ended_works` and `test_a_second_resume_after_the_scan_works` as controls |
 
 ## Coverage gaps (not bugs)
 

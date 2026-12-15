@@ -103,14 +103,39 @@ class PrintStats(object):
 
 
 class FilamentDetect(object):
-    def __init__(self):
+    """filament_detect (the RFID reader). Always idle, unless ``scan_s`` is set: then a
+    filament that reaches a head's sensor starts a card read that keeps that head's state
+    non-zero for ``scan_s`` seconds.
+
+    # MODEL: 8 s, from the printer's log of 2026-12-01 (insert event 01:24:14.0, the last
+    # ``Activate M1 card err`` at 01:24:22.2). Off by default; a scenario opts in."""
+
+    def __init__(self, sim=None):
+        self.sim = sim
         self.callbacks = []
+        self.scan_s = 0.0
+        self.busy_until = [0.0] * 4
+
+    def note_remove(self, head):
+        """Snapmaker forgets a head's filament info when its filament is pulled out.
+        # MODEL: only with ``scan_s`` set (the 2026-12-01 sequence); otherwise the info
+        # stays, as every older scenario assumes."""
+        if self.scan_s > 0 and self.sim is not None:
+            cfg = self.sim.print_task_config.print_task_config
+            for key in ('filament_vendor', 'filament_type', 'filament_sub_type'):
+                cfg[key][head] = 'NONE'
+
+    def note_insert(self, head):
+        if self.scan_s > 0 and self.sim is not None:
+            self.busy_until[head] = self.sim.reactor.monotonic() + self.scan_s
 
     def register_cb_2_update_filament_info(self, callback):
         self.callbacks.append(callback)
 
     def get_status(self, eventtime=None):
-        return {'state': [0, 0, 0, 0], 'info': [{}, {}, {}, {}]}
+        now = self.sim.reactor.monotonic() if self.sim is not None else 0.0
+        return {'state': [1 if now < until else 0 for until in self.busy_until],
+                'info': [{}, {}, {}, {}]}
 
     def is_startup_stay(self):
         return False

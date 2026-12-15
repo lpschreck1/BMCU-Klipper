@@ -44,6 +44,9 @@ assert sim.user.resume() == 'complete'
 assert sim.world.consistent() == []
 ```
 
+`sim.printer.lookup_object('filament_detect').scan_s = 8.0` turns on the RFID reader model (a head's
+sensor insert starts an 8 s card read, a remove clears its filament info); it is off by default.
+
 Triggers: `GcodeLine(prefix, n)`, `ToolChange(tool, n)`, `PrintStart(head)`, `Resume(k)`,
 `AtTime(t)`. Phase triggers (fire on world / fake-firmware / fake-feeder state, never on
 manager internals): `BmcuMoving(source, 'load'|'unload', after_mm)`, `StockFeeding(head, phase)`,

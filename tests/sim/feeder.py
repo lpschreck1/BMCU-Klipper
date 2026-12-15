@@ -128,6 +128,9 @@ class MotionSensor(object):
 
     def encoder_event(self, eventtime, state):
         self.runout_buttun_state = state
+        detector = self.sim.printer.lookup_object('filament_detect', None)
+        if detector is not None and hasattr(detector, 'note_insert'):
+            (detector.note_insert if state else detector.note_remove)(self.head)
         reactor = self.sim.reactor
         if self.sim.print_stats.state == 'printing':
             if state:

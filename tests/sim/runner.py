@@ -127,7 +127,7 @@ class Sim(object):
         p.add_object('machine_state_manager', self.machine_state)
         self.print_task_config = S.PrintTaskConfig(self)
         p.add_object('print_task_config', self.print_task_config)
-        p.add_object('filament_detect', S.FilamentDetect())
+        p.add_object('filament_detect', S.FilamentDetect(self))
         p.add_object('filament_parameters', S.FilamentParameters())
         for head in range(4):
             sensor = F.MotionSensor(self, head)

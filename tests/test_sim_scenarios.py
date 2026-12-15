@@ -680,6 +680,57 @@ class Incident10HelperStuckTest(unittest.TestCase):
 
 
 
+class Incident12RfidScanAfterInsertTest(unittest.TestCase):
+    """Real printer, 2026-12-01: the print-start load of T4 failed and the print paused. The
+    user pushed the filament into Head 3 and pressed Resume at once. Snapmaker was reading the
+    filament's RFID card (about 8 s of ``Activate M1 card err`` retries), so the resume step
+    that gives the Head its filament info waited 3 s for the reader to go idle, gave up
+    (``U1 RFID detector did not become idle for head 2``), and Snapmaker refused the Resume
+    with ``e2 not edit filament``. The second Resume, 7 s later, worked.
+    """
+
+    def fail_the_load_then_reinsert(self, scan_s):
+        sim = make_sim(self, plan=[[4], [0]], spools={0: 'PLA grey', 4: 'PLA red'})
+        sim.printer.lookup_object('filament_detect').scan_s = scan_s
+        sim.inject(F.GcodeLine('BMCU_AUTO_FEED EXTRUDER=2'), F.Clog(2))
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        sim.user.clear_fault()
+        source = sim.world.sources['bmcu0']
+        sim.world.pull(source, source.tip - (source.sensor_p - 50.0))   # out of the Head...
+        sim.settle(2.0)
+        sim.world.push(source, source.sensor_p + 5.0 - source.tip)      # ...and back in
+        sim.settle(0.5)                                                  # the sensor reports it
+        return sim
+
+    def test_the_reader_is_busy_after_the_insert(self):
+        sim = self.fail_the_load_then_reinsert(scan_s=8.0)
+        self.assertEqual(sim.printer.lookup_object('filament_detect').get_status()['state'][2], 1)
+        sim.settle(9.0)
+        self.assertEqual(sim.printer.lookup_object('filament_detect').get_status()['state'][2], 0)
+
+    @unittest.expectedFailure       # FINDINGS.md F25
+    def test_resume_right_after_the_reinsert_is_not_refused(self):
+        sim = self.fail_the_load_then_reinsert(scan_s=8.0)
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        self.assertEqual(checks.verify(sim), [])
+
+    def test_resume_once_the_scan_has_ended_works(self):
+        sim = self.fail_the_load_then_reinsert(scan_s=8.0)
+        sim.settle(9.0)
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+
+    def test_a_second_resume_after_the_scan_works(self):
+        sim = self.fail_the_load_then_reinsert(scan_s=8.0)
+        try:
+            sim.user.resume()
+        except CommandError:
+            pass
+        sim.settle(10.0)
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+
+
 class FoundByTheSimulatorTest(unittest.TestCase):
     """Bugs the simulator found; none is fixed here (plan section 7)."""
 
