@@ -163,7 +163,9 @@ def _disconnect_cases():
             ('BEFORE_ON_USE head 4', lambda: F.BeforeOnUse(3)),
             ('load T6 50 mm', lambda: F.BmcuMoving('bmcu2', 'load', 50)),
         ]
-    durations = [('3 s', 3.0), ('30 s', 30.0), ('until replug', None)]
+    durations = [('3 s', 3.0), ('until replug', None)]
+    if FULL:
+        durations.insert(1, ('30 s', 30.0))
     cases = []
     for point, trig in points:
         for label, duration in durations:
@@ -299,6 +301,10 @@ def _restart_cases():
         ('state file empty at boot', lambda: F.Idle(300.0), None, None, None, 'empty'),
         ('state file truncated at boot', lambda: F.Idle(300.0), None, None, None, 'truncated'),
     ]
+    if not FULL:       # a representative subset; BMCU_SIM_FULL=1 runs every point
+        keep = ('idle mid-layer', 'BMCU load 50 mm', 'BMCU unload 50 mm', 'BEFORE_ON_USE',
+                'state file truncated at boot')
+        points = [p for p in points if p[0] in keep]
     cases = []
     for kind in ('klipper', 'power'):
         for point, trig, plan, spools, hook, corrupt in points:
@@ -316,8 +322,8 @@ def run_restart_section(cases):
 
 SECTIONS = [
     ('M8 disconnect sweep',
-     'A BMCU cable glitch (3 s), an unplug and replug (30 s) and a cable that stays out '
-     'until the user replugs it, injected at BMCU phases (faults.py phase triggers). The '
+     'A BMCU cable glitch (3 s) and a cable that stays out until the user replugs it (the '
+     '30 s unplug and replug is added by `BMCU_SIM_FULL=1`), injected at BMCU phases (faults.py phase triggers). The '
      'user replugs and presses Resume. The plan is `T0 | T4 T6 | T5 | T6 T0`.',
      _disconnect_cases),
     ('M8 staging faults',

@@ -41,32 +41,26 @@ Reference print `T0 | T4 T6 | T3`, each fault injected just before the trigger l
 
 ## M8 disconnect sweep
 
-A BMCU cable glitch (3 s), an unplug and replug (30 s) and a cable that stays out until the user replugs it, injected at BMCU phases (faults.py phase triggers). The user replugs and presses Resume. The plan is `T0 | T4 T6 | T5 | T6 T0`.
+A BMCU cable glitch (3 s) and a cable that stays out until the user replugs it (the 30 s unplug and replug is added by `BMCU_SIM_FULL=1`), injected at BMCU phases (faults.py phase triggers). The user replugs and presses Resume. The plan is `T0 | T4 T6 | T5 | T6 T0`.
 
 Outcomes: `no_effect` (finished without pausing), `resumed` (paused, fix + Resume finished it), `stuck` (no user action finished it), `dirty` (finished, but the shared checks of `sim/checks.py` failed: BMCU and the world disagree, a lock was left, or a head printed dry).
 
 | Point | Fault | Outcome | First pause message / problem |
 |---|---|---|---|
 | idle mid-layer | disconnect 3 s | no_effect |  |
-| idle mid-layer | disconnect 30 s | no_effect |  |
 | idle mid-layer | disconnect until replug | resumed | bmcu0 control plane did not resume after printer motion. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link c |
 | load 50 mm | disconnect 3 s | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
-| load 50 mm | disconnect 30 s | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
 | load 50 mm | disconnect until replug | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
 | load 500 mm | disconnect 3 s | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
-| load 500 mm | disconnect 30 s | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
 | load 500 mm | disconnect until replug | resumed | DEVICE_OFFLINE during feed operation. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Re |
 | unload 50 mm | disconnect 3 s | resumed | Snapmaker background preparation failed on u1_head2: BMCU bmcu0 is offline. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few se |
-| unload 50 mm | disconnect 30 s | resumed | Snapmaker background preparation failed on u1_head2: BMCU bmcu0 is offline. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few se |
 | unload 50 mm | disconnect until replug | resumed | Snapmaker background preparation failed on u1_head2: BMCU bmcu0 is offline. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few se |
 | BEFORE_ON_USE | disconnect 3 s | resumed | BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Resume |
-| BEFORE_ON_USE | disconnect 30 s | resumed | BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Resume |
 | BEFORE_ON_USE | disconnect until replug | resumed | BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects by itself within a few seconds of the link coming back. Then Resume |
 | prestaging T5 | disconnect 3 s | resumed | Snapmaker background release of T4 failed during BACKGROUND_RELEASE: BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects b |
-| prestaging T5 | disconnect 30 s | resumed | Snapmaker background release of T4 failed during BACKGROUND_RELEASE: BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects b |
 | prestaging T5 | disconnect until replug | resumed | Snapmaker background release of T4 failed during BACKGROUND_RELEASE: BMCU serial port is not ready. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reconnects b |
 
-**18 cases, 2 no effect, 16 resumed, 0 stuck.**
+**12 cases, 1 no effect, 11 resumed, 0 stuck.**
 
 ## M8 staging faults
 
@@ -114,23 +108,13 @@ Outcomes: `no_effect` (finished without pausing), `resumed` (paused, fix + Resum
 |---|---|---|---|
 | idle mid-layer | klipper restart | no_effect |  |
 | BMCU load 50 mm | klipper restart | no_effect |  |
-| BMCU load near arrival | klipper restart | no_effect |  |
 | BMCU unload 50 mm | klipper restart | no_effect |  |
-| between unload and load | klipper restart | no_effect |  |
-| stock hand-back, load_feeding | klipper restart | no_effect |  |
 | BEFORE_ON_USE | klipper restart | no_effect |  |
-| durable write queued, not landed | klipper restart | no_effect |  |
-| state file empty at boot | klipper restart | no_effect |  |
 | state file truncated at boot | klipper restart | no_effect |  |
 | idle mid-layer | power restart | no_effect |  |
 | BMCU load 50 mm | power restart | no_effect |  |
-| BMCU load near arrival | power restart | no_effect |  |
 | BMCU unload 50 mm | power restart | no_effect |  |
-| between unload and load | power restart | no_effect |  |
-| stock hand-back, load_feeding | power restart | no_effect |  |
 | BEFORE_ON_USE | power restart | no_effect |  |
-| durable write queued, not landed | power restart | no_effect |  |
-| state file empty at boot | power restart | no_effect |  |
 | state file truncated at boot | power restart | no_effect |  |
 
-**20 cases, 20 no effect, 0 resumed, 0 stuck.**
+**10 cases, 10 no effect, 0 resumed, 0 stuck.**

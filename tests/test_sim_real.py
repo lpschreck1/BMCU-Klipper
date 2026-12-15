@@ -99,12 +99,14 @@ class TrimmerTest(unittest.TestCase):
         self.assertEqual(sim.tool_changes, sim.planned_tool_changes())
 
     def test_the_originals_plan_like_their_trimmed_files(self):
+        if not FULL:
+            self.skipTest('slow: set BMCU_SIM_FULL=1 to plan every untrimmed original')
         originals = glob.glob(os.path.join(FIXTURES, 'original', '*.gcode'))
         if not originals:
             self.skipTest('no untrimmed originals in tests/sim/fixtures/real/original/')
         for original in originals:
             trimmed = os.path.join(self.tmp, os.path.basename(original))
-            trim_gcode.main([original, trimmed])
+            trim_gcode.main([original, trimmed, '--lean'])
             self.assertEqual(plan_projection(original), plan_projection(trimmed), original)
             self.assertLess(os.path.getsize(trimmed), 1.2e6, original)
 
@@ -123,8 +125,18 @@ def run_file(test, path, faults=()):
     return sim
 
 
-def fixture_files():
-    return sorted(glob.glob(os.path.join(FIXTURES, '*.gcode')))
+FULL = bool(os.environ.get('BMCU_SIM_FULL'))
+DEFAULT_FIXTURES = ('baby_yoda.gcode', 'bmcu_test_print.gcode', 'stock_only.gcode')
+
+
+def fixture_files(everything=False):
+    """Every trimmed fixture; by default only a representative three (all with
+    ``BMCU_SIM_FULL=1``)."""
+    files = sorted(glob.glob(os.path.join(FIXTURES, '*.gcode')))
+    if everything or FULL:
+        return files
+    chosen = [f for f in files if os.path.basename(f) in DEFAULT_FIXTURES]
+    return chosen or files
 
 
 class FixtureTest(unittest.TestCase):

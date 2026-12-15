@@ -290,5 +290,24 @@ class Findings(unittest.TestCase):
         self.assertLessEqual(max(sim.dry_mm().values()), checks.DRY_TOLERANCE_MM)
 
 
+class CoilDriftTest(unittest.TestCase):
+    """The coil's idle frequency drifts while the print is paused. A load check that trusted
+    a baseline read before the pause would call an empty nozzle loaded (the 'air print after
+    Resume' of 2026-11-26)."""
+
+    def test_a_drift_over_a_long_pause_does_not_cause_a_dry_print(self):
+        for delta in (1000.0, -500.0):
+            sim = make_sim(self, plan=[[0], [4, 6]], spools={0: 'PLA grey', 4: 'PLA red',
+                                                              6: 'PLA black'})
+            sim.inject(F.GcodeLine('BMCU_AUTO_FEED EXTRUDER=2'), F.Clog(2))
+            sim.start()
+            self.assertEqual(sim.run_until_stopped(), 'paused')
+            sim.user.clear_fault()
+            F.CoilDrift(2, delta).apply(sim)
+            sim.settle(1800.0)
+            self.assertEqual(sim.user.resume(), 'complete', delta)
+            self.assertEqual(checks.verify(sim), [], delta)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -123,6 +123,7 @@ class Head(object):
         self.sources = []
         self.heater = Heater('extruder%s' % ('' if index == 0 else index))
         self.clog = False
+        self.coil_offset = 0.0         # CoilDrift fault: every reading shifts by this
         self.sensor_lag_mm = None      # SensorLag fault, see snapmaker.py
         self.sensor_stuck = None       # SensorStuck fault: forced value
         self.extruded_mm = 0.0         # total flow out of the nozzle
@@ -203,12 +204,13 @@ class World(object):
         clog or a deformed tip never gets the filament into the zone. The reading is a
         state, so a filament the user pushes through by hand also reads high."""
         item = self.heads[head]
+        base = BASELINE_COIL + item.coil_offset
         for source in item.sources:
             if source.tip is not None and source.tip >= source.nozzle_p - self.COIL_ZONE_MM:
-                return BASELINE_COIL + COIL_GOOD_DELTA
+                return base + COIL_GOOD_DELTA
         if item.clog:
-            return BASELINE_COIL + COIL_MISS_DELTA
-        return BASELINE_COIL
+            return base + COIL_MISS_DELTA
+        return base
 
     # -- motion --------------------------------------------------------------
     def _limit(self, source, forward):

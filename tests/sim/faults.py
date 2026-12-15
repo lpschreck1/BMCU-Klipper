@@ -315,6 +315,23 @@ class DeformedTip(Fault):
             sim.world._apply(source, source.nozzle_p - 2.0 - source.tip)
 
 
+class CoilDrift(Fault):
+    """The coil's idle frequency shifts by ``delta`` (temperature, a long pause). A baseline
+    read before the drift makes an empty nozzle look loaded, and a loaded one look empty.
+    # MODEL: a uniform offset; ``clear`` (the user waits for it) does not undo it."""
+    name = 'coil_drift'
+
+    def __init__(self, head, delta=1000.0):
+        self.head = head
+        self.delta = float(delta)
+
+    def apply(self, sim):
+        sim.world.heads[self.head].coil_offset = self.delta
+
+    def clear(self, sim):
+        return None
+
+
 class Runout(Fault):
     """The spool empties ``at_mm`` into the path; ``present`` goes false."""
     name = 'runout'
