@@ -1691,6 +1691,14 @@ class BMCUManager(object):
         if loaded:
             return loaded[0]
         tools = []
+        pending = getattr(self, '_u1_toolchange_resume_pending', None)
+        if (isinstance(pending, dict) and pending.get('kind') == 'before_on_use' and
+                pending.get('endpoint') == endpoint.name):
+            # The load that failed on this Head. 2026-11-27: a print-start load
+            # (the Head's only tool, so no tool change in the plan) failed, and
+            # without this the Head got no filament info and Resume was refused
+            # ("e2 not edit filament").
+            tools.append(pending.get('tool', -1))
         cursor = getattr(self, '_u1_toolchange_cursor', -1)
         plan = getattr(self, '_u1_toolchange_plan', []) or []
         if isinstance(cursor, int) and 0 <= cursor < len(plan):
@@ -1903,6 +1911,14 @@ class BMCUManager(object):
         endpoint = self._u1_endpoint_for_head(head)
         if (endpoint is None or
                 not self._assigned_routes_for_endpoint(endpoint.name)):
+            return False
+        pending = self._u1_toolchange_resume_pending
+        if (isinstance(pending, dict) and pending.get('kind') == 'before_on_use' and
+                pending.get('endpoint') == endpoint.name and
+                endpoint.entry_sensor_snapshot().get('physical_detected')):
+            # The failed load's own recovery runs in the resume (T/SM_PRINT_AUTO_FEED)
+            # and pushes the filament into the gears; identifying it by extruding
+            # cannot work while its tip is short of the gears.
             return False
         try:
             # A failed load can leave its route UNCERTAIN; settle it first.
@@ -2182,6 +2198,201 @@ class BMCUManager(object):
             self._critical_motion_pending or
             self._critical_motion_active or
             self._critical_motion_depth)
+
+    U1_COIL_ASSIST_MM = 25.0          # Head turn while the raised pressure holds
+    U1_COIL_ASSIST_PRESSURE_PCT = 95.0  # firmware maximum (default target 82)
+    # No wait for the pressure to build before the gears turn: a tip pressed into
+    # gears that stand still is the stall this retry exists for (2026-12-01).
+    U1_COIL_ASSIST_SETTLE_S = 0.0
+    U1_COIL_ASSIST_HEAD_MM = 25.0     # Head extruder turns meanwhile, to grip
+    U1_COIL_ASSIST_HEAD_SPEED = 180.0  # mm/min
+
+    def _u1_push_into_turning_gears(self, device, channel, endpoint):
+        """Press the tip harder into the gears while they turn.
+
+        The firmware never pushes past its load pressure target: a send-out
+        (FEED_DISTANCE) switches to the same pressure hold once the buffer reaches
+        about 80 %, so on 2026-11-27 the old assist fed -1.2 mm and timed out. The
+        target itself (CONFIG_LOAD_PRESSURE_PCT, 75..95, default 82) can be raised
+        in RAM. So: raise it to U1_COIL_ASSIST_PRESSURE_PCT and start the hold
+        (BEFORE_ON_USE) as the Head extruder starts turning slowly, then restore
+        it. BMCU sends nothing
+        while the Head moves (printer-critical motion); the firmware holds the
+        higher pressure on its own. Returns the mm BMCU fed."""
+        key = protocol.CONFIG_LOAD_PRESSURE_PCT
+        previous = float(device.motion_config.get(key, 82.0) or 82.0)
+        raised = False
+        device.refresh()
+        before = float(device.status['meters'][channel])
+        try:
+            if (self._load_pressure_runtime_supported(device) and
+                    previous < self.U1_COIL_ASSIST_PRESSURE_PCT):
+                device.config_set(key, float(self.U1_COIL_ASSIST_PRESSURE_PCT))
+                raised = True
+            device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
+            if self.U1_COIL_ASSIST_SETTLE_S > 0.0:
+                self.reactor.pause(self.reactor.monotonic() +
+                                   self.U1_COIL_ASSIST_SETTLE_S)
+            device.refresh()
+            logging.info(
+                'BMCU %s Channel %d load pressure %s%% (was %.0f%%), buffer %s%%; '
+                'turning the %s extruder %.0f mm',
+                device.name, channel + 1,
+                ('%.0f' % self.U1_COIL_ASSIST_PRESSURE_PCT) if raised else
+                'unchanged at %.0f' % previous, previous,
+                device.status['buffer_pct'][channel], endpoint.name,
+                self.U1_COIL_ASSIST_HEAD_MM)
+            endpoint.extrude(self.U1_COIL_ASSIST_HEAD_MM,
+                             self.U1_COIL_ASSIST_HEAD_SPEED)
+        finally:
+            if raised:
+                try:
+                    device.config_set(key, previous)
+                except Exception:
+                    logging.exception('BMCU %s could not restore load pressure '
+                                      '%.0f%%', device.name, previous)
+        device.refresh()
+        return (float(device.status['meters'][channel]) - before) * 1000.0
+
+    def _u1_drive_to_coil(self, device, channel, endpoint, material, baseline,
+                          threshold, remaining_mm=None):
+        """Push into the gears, then the normal BEFORE_ON_USE run to the coil with
+        the pressure hold, then the coil check.
+
+        The coil is compared with a baseline read here, just before the push, at
+        the temperature the check runs at. A baseline from before a pause is no
+        good: on 2026-11-26 the coil drifted by 1078 and 2318 over two pauses with
+        no filament moving, a Resume took that for a load, and the print went on
+        with nothing in the Head (air printing). ``baseline`` is ignored."""
+        del baseline
+        fresh = endpoint.capture_signal()
+        if fresh is None:
+            raise EndpointError(
+                'U1_TOOLHEAD_RECOVERY_EVIDENCE_MISSING: %s coil could not be read '
+                'before the push' % endpoint.name)
+        baseline = float(fresh)
+        device.refresh()
+        before_push_m = float(device.status['meters'][channel])
+        pushed = self._u1_push_into_turning_gears(device, channel, endpoint)
+        device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
+        remaining = float(remaining_mm or 34.0)
+        endpoint.extrude(max(5.0, min(remaining, 70.0)), 360.0)
+        device.refresh()
+        # The gears pulled filament through if the BMCU encoder followed the Head
+        # (after the push, so the slow turn and the run). Filament the user already
+        # fed to the nozzle by hand reads high in the fresh baseline too, so the
+        # coil alone cannot tell; the encoder can. The slow turn counts too: a
+        # buffer the push left compressed gives up its slack first.
+        followed = (float(device.status['meters'][channel]) -
+                    pushed / 1000.0 - before_push_m) * 1000.0
+        try:
+            evidence = endpoint.verify_loaded_after_pause(
+                material, baseline=baseline, threshold=threshold)
+        except EndpointError as exc:
+            if followed < self.U1_DRIVE_FOLLOW_MIN_MM:
+                raise EndpointError(
+                    '%s; and %s Channel %d moved only %.1f mm while the Head '
+                    'turned' % (exc, device.name, channel + 1, followed))
+            logging.info(
+                'BMCU %s Channel %d followed the Head %.1f mm: loaded, though the '
+                'coil was already high (filament fed by hand)',
+                device.name, channel + 1, followed)
+            evidence = {'coil_confirmed': False}
+        evidence = dict(evidence or {})
+        evidence['assist_push_mm'] = pushed
+        evidence['followed_mm'] = followed
+        return evidence
+
+    U1_RECOVERY_RELOAD_EMPTY = True
+    U1_DRIVE_FOLLOW_MIN_MM = 15.0     # encoder motion that proves the gears pull it
+
+    def _u1_recovery_feed_again(self, device, channel, endpoint, material, pending,
+                                temperature_profile=None):
+        """On Resume after a failed BEFORE_ON_USE: the filament is not in the gears
+        (trimmed, pulled back, or never got there). Heat and move to the discard
+        position, bring it to the Head sensor if it is behind it, then push it into
+        the turning gears and run it to the coil, as a load would."""
+        self._endpoint_temperature_call(
+            endpoint, 'prepare_load', material, temperature_profile)
+        self._endpoint_temperature_call(
+            endpoint, 'prepare_load_position', material, temperature_profile)
+        self._endpoint_temperature_call(
+            endpoint, 'ensure_bite_ready', material, temperature_profile)
+        snapshot = endpoint.entry_sensor_snapshot()
+        if not snapshot.get('physical_detected'):
+            maximum_mm = float(endpoint.get('max_route_mm', self.max_route_mm) or
+                               self.max_route_mm)
+            contact_pct = self._device_loading_handoff_pct(device, endpoint)
+            timeout_s = self._effective_feed_timeout(
+                device, maximum_mm, float(endpoint.get(
+                    'contact_timeout', self.contact_timeout) or
+                    self.contact_timeout))
+            logging.info('BMCU recovery: feeding %s Channel %d to the %s sensor',
+                         device.name, channel + 1, endpoint.name)
+            device.set_motion(channel, protocol.MOTION_IDLE)
+            op_id, policy = self._start_endpoint_arrival_operation(
+                device, channel, endpoint, maximum_mm, contact_pct, timeout_s)
+            if policy.get('sensor_authoritative'):
+                arrival = self._wait_sensor_arrival(
+                    device, channel, endpoint, op_id, policy, maximum_mm,
+                    poll_interval=0.050)
+            else:
+                arrival = self._wait_feed_operation(
+                    device, op_id, timeout_s + 2.0, endpoint, 'entry_sensor')
+            self._resolve_endpoint_arrival_result(
+                device, channel, endpoint, arrival, policy, timeout_s,
+                allow_partial=False)
+        logging.info('BMCU recovery: pushing %s Channel %d into the turning %s gears',
+                     device.name, channel + 1, endpoint.name)
+        return self._u1_drive_to_coil(
+            device, channel, endpoint, material,
+            pending.get('coil_baseline'), pending.get('coil_threshold'),
+            70.0 - self.U1_COIL_ASSIST_HEAD_MM)
+
+    def _u1_coil_assist_push(self, device, channel, endpoint, material, exc):
+        """One automatic retry when the BEFORE_ON_USE coil check sees nothing.
+
+        2026-11-26 on the printer: bmcu0 Channel 2 stopped just short of Head 3's
+        gears three times. The firmware's pressure hold squeezed the buffer to its
+        target (81 of 82 %) and stopped pushing; the filament didn't move until the
+        user pushed by hand. BMCU now makes one measured push past that target into
+        the turning gears (_u1_drive_to_coil). If that fails too, the original
+        error stands and the print pauses as before."""
+        if (getattr(endpoint, 'driver', '') != 'snapmaker_u1' or
+                'U1_TOOLHEAD_NOT_LOADED' not in str(exc)):
+            raise exc
+        config = getattr(endpoint, 'config', {}) or {}
+        baseline = config.get('_u1_last_coil_baseline')
+        threshold = config.get('_u1_last_coil_threshold')
+        if baseline is None or threshold is None:
+            raise exc
+        logging.info(
+            'BMCU %s Channel %d did not reach the %s gears; raising the load '
+            'pressure to %.0f%% while the Head turns, then checking again',
+            device.name, channel + 1, endpoint.name,
+            self.U1_COIL_ASSIST_PRESSURE_PCT)
+        try:
+            evidence = self._u1_drive_to_coil(
+                device, channel, endpoint, material, baseline, threshold,
+                config.get('_u1_last_nozzle_search_mm'))
+        except Exception as assist_exc:
+            logging.info('BMCU %s Channel %d assist push did not load it: %s',
+                         device.name, channel + 1, assist_exc)
+            try:
+                device.set_motion(channel, protocol.MOTION_IDLE)
+            except Exception:
+                pass
+            raise EndpointError(
+                '%s BMCU also raised its load pressure to %.0f%% and turned the '
+                'gears, without success: check the tip of %s Channel %d (trim it '
+                'if bent) and that the nozzle is clear, then Resume, and BMCU will '
+                'feed it again' % (
+                    str(exc), self.U1_COIL_ASSIST_PRESSURE_PCT, device.name,
+                    channel + 1))
+        logging.info(
+            'BMCU %s Channel %d loaded after the assist push (%.1f mm)',
+            device.name, channel + 1, evidence.get('assist_push_mm', 0.0))
+        return evidence
 
     def _wait_critical_motion_released(self, timeout=None):
         """Wait out the release delay after homing or probing has ended.
@@ -13178,8 +13389,18 @@ class BMCUManager(object):
                     device.status['motion'][channel],
                     snapshot.get('physical_detected'), snapshot.get('source'),
                     snapshot.get('enabled'))
-            if self._u1_has_authoritative_entry_sensor(endpoint):
-
+            # Snapmaker U1: the pressure hold starts only once the hotend is
+            # ready, right before the Head extruder turns for the bite. Holding it
+            # through the M109 wait pressed the tip into gears that stood still,
+            # and a tip flattened or wedged there was often never gripped once
+            # they turned (loads stopping just short of the gears, 2026-11-26 and
+            # 2026-12-01). Loads went in when the gears were already turning as
+            # the tip arrived.
+            u1_hold_at_bite = bool(
+                self._u1_has_authoritative_entry_sensor(endpoint) and
+                not detached_source_handoff)
+            if (self._u1_has_authoritative_entry_sensor(endpoint) and
+                    not u1_hold_at_bite):
                 self._set_u1_foreground_load_motion(
                     device, channel, protocol.MOTION_BEFORE_ON_USE)
             if not generic_contract:
@@ -13187,6 +13408,9 @@ class BMCUManager(object):
                     endpoint, 'ensure_bite_ready', material,
                     load_temperature_profile)
             if self._u1_has_authoritative_entry_sensor(endpoint):
+                if u1_hold_at_bite:
+                    self._set_u1_foreground_load_motion(
+                        device, channel, protocol.MOTION_BEFORE_ON_USE)
                 u1_pressure_evidence = self._wait_u1_firmware_pressure_hold(
                     device, channel, endpoint, timeout_s,
                     arrival_evidence=arrival)
@@ -13451,8 +13675,12 @@ class BMCUManager(object):
             phase = ('BEFORE_ON_USE'
                      if endpoint.driver == 'snapmaker_u1' else 'TOOLHEAD_PREPARATION')
             self._set_phase(device, phase, channel=channel)
-            load_ready_evidence = self._endpoint_temperature_call(
-                endpoint, 'load_ready', material, load_temperature_profile)
+            try:
+                load_ready_evidence = self._endpoint_temperature_call(
+                    endpoint, 'load_ready', material, load_temperature_profile)
+            except EndpointError as exc:
+                load_ready_evidence = self._u1_coil_assist_push(
+                    device, channel, endpoint, material, exc)
             if self.debug_enabled and endpoint.driver == 'snapmaker_u1':
                 self._debug_log(
                     'U1 %s BEFORE_ON_USE passive evidence accepted: %s',
@@ -16268,6 +16496,30 @@ class BMCUManager(object):
         recovery_phase = str(pending.get('phase', 'verify') or 'verify')
         if recovery_phase not in ('verify', 'primed', 'loaded'):
             raise BMCUError('invalid U1 toolchange recovery phase')
+        device.refresh()
+        if (self.U1_RECOVERY_RELOAD_EMPTY and recovery_phase == 'verify' and
+                self._route_states_from_status(device.status)[channel] ==
+                protocol.ROUTE_EMPTY):
+            # The filament was pulled back out of the Head (the user trimmed it, or
+            # Resume settled the route with the Head sensor clear): load it again
+            # from scratch, as a tool change would.
+            logging.info(
+                'BMCU recovery: %s Channel %d is EMPTY; loading T%d again',
+                device.name, channel + 1, int(tool))
+            self._u1_toolchange_resume_pending.clear()
+            previous_profile = getattr(self, '_u1_pending_temperature_profile', None)
+            try:
+                self._u1_pending_temperature_profile = temperature_profile
+                self.load_tool(int(tool), gcmd)
+            finally:
+                self._u1_pending_temperature_profile = previous_profile
+            self._activate_u1_logical_tool(int(tool), endpoint)
+            if plan_index is not None and int(plan_index) >= 0:
+                self._commit_u1_toolchange(plan_index)
+            self._save_runtime()
+            if gcmd is not None:
+                gcmd.respond_info('BMCU loaded T%d again and resumed' % int(tool))
+            return True
         self._lock(
             device, endpoint, 'RESUME BEFORE_ON_USE T%d' % int(tool),
             channel=channel)
@@ -16310,10 +16562,13 @@ class BMCUManager(object):
 
             if recovery_phase == 'verify':
                 self._set_phase(device, 'RESUME_BEFORE_ON_USE_VERIFY', channel=channel)
-                endpoint.verify_loaded_after_pause(
-                    material=material,
-                    baseline=pending.get('coil_baseline'),
-                    threshold=pending.get('coil_threshold'))
+                # Never accept the load on a coil read alone: the coil drifts over a
+                # pause (2026-11-26, an air print after Resume). Heat, feed it back
+                # to the Head sensor if needed, push it into the gears and check
+                # the coil against a fresh baseline, every time.
+                self._u1_recovery_feed_again(
+                    device, channel, endpoint, material, pending,
+                    temperature_profile)
                 endpoint.suspend_managed_sensors()
                 self._endpoint_temperature_call(
                     endpoint, 'prepare_load', material, temperature_profile,

@@ -14,7 +14,7 @@ from unittest import mock
 import _support  # noqa: F401
 from bmcu_core import endpoints as E
 from bmcu_core import manager as M
-from sim import faults as F
+from sim import checks, faults as F
 from sim.klipper import CommandError
 from sim.runner import Sim
 
@@ -394,6 +394,237 @@ class Incident9UnrecordedFilamentTest(unittest.TestCase):
         sim.inject(F.GcodeLine('PRINT_START'), F.Unrecorded('bmcu0'))
         sim.run_print()
         self.assertTrue(any('checking which Channel it is' in l for l in sim.gcode.output))
+
+
+class WeakPressureAssistTest(unittest.TestCase):
+    """2026-11-26 on the printer: bmcu0 Channel 2 stopped short of Head 3's gears
+    three times (coil path_delta 28, 14), the pressure hold at its buffer target and
+    not pushing. The user pushed by hand and it loaded. BMCU now makes that push
+    itself, once, before it pauses."""
+
+    def sim(self):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.WeakPressure('bmcu1'))
+        return sim
+
+    def test_the_assist_push_loads_it_without_a_pause(self):
+        sim = self.sim()
+        real = M.BMCUManager._u1_coil_assist_push
+        calls = []
+        def spy(self, *args):
+            calls.append(args[1])
+            return real(self, *args)
+        with mock.patch.object(M.BMCUManager, '_u1_coil_assist_push', spy):
+            self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+        self.assertEqual(calls, [1])            # bmcu0 Channel 2, once
+        self.assertEqual(sim.tool_changes, sim.planned_tool_changes())
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_without_the_assist_it_pauses(self):
+        sim = self.sim()
+        def no_assist(self, device, channel, endpoint, material, exc):
+            raise exc
+        with mock.patch.object(M.BMCUManager, '_u1_coil_assist_push', no_assist):
+            sim.start()
+            state = sim.run_until_stopped()
+        self.assertEqual(state, 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+
+    def test_without_raising_the_pressure_target_it_pauses(self):
+        # 2026-11-27: the firmware never pushes past its target, so the old assist
+        # (a FEED_DISTANCE at the default 82 %) fed -1.2 mm and timed out
+        sim = self.sim()
+        with mock.patch.object(M.BMCUManager, 'U1_COIL_ASSIST_PRESSURE_PCT', 82.0):
+            sim.start()
+            state = sim.run_until_stopped()
+        self.assertEqual(state, 'paused')
+        self.assertIn('raised its load pressure', sim.print_stats.message)
+
+    def test_a_clog_still_pauses_and_says_to_push_by_hand(self):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.Clog(2))
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        self.assertIn('without success: check the tip of bmcu0 Channel', sim.print_stats.message)
+        out = checks.recover(sim, ('clear_fault',), start=False)
+        self.assertEqual(out.state, 'complete', out.messages)
+
+
+class GearsTurnAsTheTipArrivesTest(unittest.TestCase):
+    """2026-12-01 on the printer: bmcu0 Channel 1 stopped short of Head 3's gears
+    and stayed there at 95 % pressure, the buffer fully compressed. Loads went in
+    when the Head was already extruding as the filament arrived. BMCU used to start
+    its pressure hold at the Head sensor, then wait for the hotend (M109) with the
+    tip pressed into gears that stood still. The hold now starts as the gears turn."""
+
+    def sim(self):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.WedgeOnStillGears('bmcu0'))
+        sim.inject(F.GcodeLine('PRINT_START'), F.WedgeOnStillGears('bmcu1'))
+        return sim
+
+    def test_loads_without_a_pause(self):
+        sim = self.sim()
+        self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+        self.assertEqual(sim.tool_changes, sim.planned_tool_changes())
+        self.assertFalse(any('wedged' in e[1] for e in sim.world.events),
+                         sim.world.events)
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_holding_through_the_heat_up_wedges_it(self):
+        # the old order: the hold starts at the Head sensor, before M109
+        real = E.SnapmakerU1Endpoint.ensure_bite_ready
+        def hold_first(endpoint, *args, **kwargs):
+            manager = endpoint.manager
+            target = getattr(manager, '_wedge_test_target', None)
+            for dev in manager.devices:
+                if target is not None and dev.name == target[0]:
+                    dev.set_motion(target[1], M.protocol.MOTION_BEFORE_ON_USE)
+            return real(endpoint, *args, **kwargs)
+        orig_set = M.BMCUManager._set_phase
+        def track(self, device, phase, channel=None):
+            self._wedge_test_target = (
+                (device.name, channel) if phase == 'PREPARE_BITE' else None)
+            return orig_set(self, device, phase, channel=channel)
+        sim = self.sim()
+        sim.start()
+        with mock.patch.object(E.SnapmakerU1Endpoint, 'ensure_bite_ready', hold_first), \
+                mock.patch.object(M.BMCUManager, '_set_phase', track):
+            state = sim.run_until_stopped()
+        self.assertEqual(state, 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        self.assertTrue(any('wedged' in e[1] for e in sim.world.events))
+
+
+class TrimThenResumeTest(unittest.TestCase):
+    """2026-11-26 on the printer: after the load failed, the user trimmed the tip and
+    pressed Resume, and BMCU did not feed it again: the recovery only checked the
+    coil. It now loads the Channel again (pulled back out of the Head: EMPTY), or
+    pushes it into the gears (still at the Head sensor: UNCERTAIN)."""
+
+    def paused_then_trimmed(self, leave_at_mm):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.DeformedTip('bmcu1'))
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        # the user pulls it back, trims the tip and puts it back to ``leave_at_mm``
+        # past the Head sensor (negative: behind it)
+        source = sim.world.sources['bmcu1']
+        source.quality = 'good'
+        sim.world.pull(source, source.tip - (source.sensor_p + leave_at_mm))
+        sim.settle(2.0)
+        return sim
+
+    def assert_finished(self, sim, state):
+        self.assertEqual(state, 'complete', sim.print_stats.message)
+        changes = [t for i, t in enumerate(sim.tool_changes)
+                   if i == 0 or sim.tool_changes[i - 1] != t]   # a retried load twice
+        self.assertEqual(changes, sim.planned_tool_changes())
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_pulled_back_behind_the_sensor_it_is_loaded_again(self):
+        sim = self.paused_then_trimmed(-40.0)
+        self.assert_finished(sim, sim.user.resume())
+
+    def test_without_reloading_an_empty_route_resume_fails(self):
+        # Two things reload it: the resume pre-load (which now finds the failed
+        # tool's route) and the recovery's EMPTY branch. Without both it fails.
+        sim = self.paused_then_trimmed(-40.0)
+        with mock.patch.object(M.BMCUManager, 'U1_RECOVERY_RELOAD_EMPTY', False), \
+                mock.patch.object(M.BMCUManager, '_u1_resume_load_bmcu_source',
+                                  lambda self, head, gcmd: False):
+            with self.assertRaises(CommandError):
+                sim.user.resume()
+
+    def test_left_at_the_sensor_it_is_pushed_into_the_gears(self):
+        sim = self.paused_then_trimmed(8.0)
+        self.assert_finished(sim, sim.user.resume())
+
+    def test_without_feeding_again_resume_fails(self):
+        sim = self.paused_then_trimmed(8.0)
+        def no_feed(self, *args, **kwargs):
+            raise E.EndpointError('U1_TOOLHEAD_NOT_LOADED: not fed again')
+        with mock.patch.object(M.BMCUManager, '_u1_recovery_feed_again', no_feed):
+            with self.assertRaises(CommandError):
+                sim.user.resume()
+
+
+class CoilDriftAirPrintTest(unittest.TestCase):
+    """2026-11-26 on the printer: a load failed (and the assist push), the Head coil
+    drifted over the pause (+1078 on Head 3, +2318 on Head 4), and the Resume
+    recovery read the coil alone against the pre-pause baseline, took the drift for
+    a load, primed and printed with nothing in the Head."""
+
+    def paused_with_drift(self):
+        sim = make_sim(self, plan=[[0], [4], [5], [3]],
+                       spools={0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 3: 'PLA white'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.DeformedTip('bmcu1'))
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        F.CoilDrift(2, 1500.0).apply(sim)
+        return sim
+
+    def test_resume_does_not_take_the_drift_for_a_load(self):
+        sim = self.paused_with_drift()
+        with self.assertRaises(CommandError) as ctx:
+            sim.user.resume()                   # tip still bent: it must refuse
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', str(ctx.exception))
+        self.assertLessEqual(sim.dry_mm().get(2, 0.0), checks.DRY_TOLERANCE_MM)
+        # the user trims the tip; the next Resume loads it and the print finishes
+        sim.world.sources['bmcu1'].quality = 'good'
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        self.assertEqual(checks.verify(sim), [])
+
+    def test_negative_control_the_old_coil_read_air_prints(self):
+        sim = self.paused_with_drift()
+        def old_verify(self, device, channel, endpoint, material, pending,
+                       temperature_profile=None):
+            endpoint.verify_loaded_after_pause(
+                material=material, baseline=pending.get('coil_baseline'),
+                threshold=pending.get('coil_threshold'))
+        with mock.patch.object(M.BMCUManager, '_u1_recovery_feed_again', old_verify):
+            state = sim.user.resume()
+        self.assertEqual(state, 'complete')
+        self.assertTrue(any('printed' in p and 'did not have' in p
+                            for p in checks.verify(sim)), checks.verify(sim))
+
+
+class PrintStartOnlyToolNoFilamentInfoTest(unittest.TestCase):
+    """2026-11-27 on the printer: a print whose only tool on Head 3 is the first one
+    (no tool change for it in the plan) failed its print-start load. The user pulled
+    the filament out and back (the stock sensor's remove event clears the Head's
+    filament info), and every Resume was refused: 'e2 not edit filament'. BMCU's
+    resume projection found no route for the Head."""
+
+    def paused_and_cleared(self):
+        sim = make_sim(self, plan=[[5]], spools={5: 'PLA red'})
+        sim.inject(F.GcodeLine('PRINT_START'), F.DeformedTip('bmcu1'))
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        self.assertIn('U1_TOOLHEAD_NOT_LOADED', sim.print_stats.message)
+        sim.world.sources['bmcu1'].quality = 'good'        # the user trims it
+        cfg = sim.print_task_config.print_task_config
+        for key in ('filament_type', 'filament_vendor', 'filament_sub_type'):
+            cfg[key][2] = 'NONE'                           # what the remove event does
+        return sim
+
+    def test_resume_projects_the_failed_tool_and_finishes(self):
+        sim = self.paused_and_cleared()
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        self.assertEqual(checks.verify(sim), [])
+
+    def test_without_the_failed_tool_resume_is_refused(self):
+        sim = self.paused_and_cleared()
+        sim.manager._u1_toolchange_resume_pending.clear()
+        with self.assertRaises(CommandError) as ctx:
+            sim.user.resume()
+        self.assertIn('not edit filament', str(ctx.exception))
 
 
 class BufferSlackIdentifyTest(unittest.TestCase):

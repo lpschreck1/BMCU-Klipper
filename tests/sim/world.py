@@ -79,6 +79,8 @@ class Source(object):
         self.present = False          # filament detected at the outlet
         self.assisting = False        # its motor follows the head (see gear_move)
         self.buffer_slack_mm = 0.0    # filament stored in a compressed buffer (BufferSlack)
+        self.wedge_prone = False      # WedgeOnStillGears fault
+        self.pressed_still_s = 0.0    # time held against gears that stood still
 
     # positions along this source's path
     @property
@@ -123,11 +125,11 @@ class Head(object):
         self.sources = []
         self.heater = Heater('extruder%s' % ('' if index == 0 else index))
         self.clog = False
-        self.coil_offset = 0.0         # CoilDrift fault: every reading shifts by this
         self.sensor_lag_mm = None      # SensorLag fault, see snapmaker.py
         self.sensor_stuck = None       # SensorStuck fault: forced value
         self.extruded_mm = 0.0         # total flow out of the nozzle
         self.last_grip_at = None
+        self.last_turn_at = None       # last forward turn of the gears
 
 
 class World(object):
@@ -204,13 +206,13 @@ class World(object):
         clog or a deformed tip never gets the filament into the zone. The reading is a
         state, so a filament the user pushes through by hand also reads high."""
         item = self.heads[head]
-        base = BASELINE_COIL + item.coil_offset
+        drift = float(getattr(item, 'coil_drift', 0.0) or 0.0)   # CoilDrift fault
         for source in item.sources:
             if source.tip is not None and source.tip >= source.nozzle_p - self.COIL_ZONE_MM:
-                return base + COIL_GOOD_DELTA
+                return BASELINE_COIL + COIL_GOOD_DELTA + drift
         if item.clog:
-            return base + COIL_MISS_DELTA
-        return base
+            return BASELINE_COIL + COIL_MISS_DELTA + drift
+        return BASELINE_COIL + drift
 
     # -- motion --------------------------------------------------------------
     def _limit(self, source, forward):
@@ -272,7 +274,9 @@ class World(object):
         # gears; only the gears turning (gear_move) carry it on to the nozzle. Without
         # this, a background SEND_OUT to a parked head pushed the tip to the nozzle.
         if source.tip is not None and mm > 0:
-            room = max(0.0, source.gears_p - source.tip)
+            # (WeakPressure: at the default target the tip stops 3 mm short)
+            stop = source.gears_p - (3.0 if getattr(source, 'held', False) else 0.0)
+            room = max(0.0, stop - source.tip)
             if mm > room:
                 moved = self._apply(source, room) if room > 0 else 0.0
                 source.stalled = True
@@ -305,6 +309,8 @@ class World(object):
         mm = float(mm)
         if self.frozen:
             return 0.0, 0.0
+        if mm > 0:
+            item.last_turn_at = self.now
         if mm > 0 and not item.heater.can_extrude():
             raise WorldError('extrude below %.0f C' % MIN_EXTRUDE_TEMP)
         candidates = [s for s in item.sources if s.past(s.sensor_p)]

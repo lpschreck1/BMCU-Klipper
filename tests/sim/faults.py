@@ -315,23 +315,6 @@ class DeformedTip(Fault):
             sim.world._apply(source, source.nozzle_p - 2.0 - source.tip)
 
 
-class CoilDrift(Fault):
-    """The coil's idle frequency shifts by ``delta`` (temperature, a long pause). A baseline
-    read before the drift makes an empty nozzle look loaded, and a loaded one look empty.
-    # MODEL: a uniform offset; ``clear`` (the user waits for it) does not undo it."""
-    name = 'coil_drift'
-
-    def __init__(self, head, delta=1000.0):
-        self.head = head
-        self.delta = float(delta)
-
-    def apply(self, sim):
-        sim.world.heads[self.head].coil_offset = self.delta
-
-    def clear(self, sim):
-        return None
-
-
 class Runout(Fault):
     """The spool empties ``at_mm`` into the path; ``present`` goes false."""
     name = 'runout'
@@ -418,6 +401,57 @@ class Unrecorded(Fault):
     def clear(self, sim):
         source = sim.world.sources[self.source]
         sim.world.pull(source, source.tip or 0.0)
+
+
+class CoilDrift(Fault):
+    """The Head coil's reading moves with no filament moving: 2026-11-26 on the
+    printer it rose by 1078 (Head 3) and 2318 (Head 4) over a pause."""
+    name = 'coil_drift'
+
+    def __init__(self, head, amount):
+        self.head = int(head)
+        self.amount = float(amount)
+
+    def apply(self, sim):
+        sim.world.heads[self.head].coil_drift = self.amount
+
+    def clear(self, sim):
+        sim.world.heads[self.head].coil_drift = 0.0
+
+
+class WeakPressure(Fault):
+    """2026-11-26, bmcu0 Channel 2 into Head 3: the BEFORE_ON_USE pressure hold
+    squeezed the buffer to its target and stopped, with the tip short of the gears.
+    A harder push (a feed op, or the user's hand) got it in."""
+    name = 'weak_pressure'
+
+    def __init__(self, source):
+        self.source = source
+
+    def apply(self, sim):
+        sim.world.sources[self.source].weak_pressure = True
+
+    def clear(self, sim):
+        sim.world.sources[self.source].weak_pressure = False
+
+
+class WedgeOnStillGears(Fault):
+    """2026-12-01, bmcu0 Channel 1 into Head 3: the tip stopped short of the gears
+    and stayed there at 95 % pressure with the buffer fully compressed, while
+    loads went in when the Head was already extruding as the filament arrived.
+    Pressed into gears that stand still, the tip wedges and they miss it."""
+    name = 'wedge_on_still_gears'
+
+    def __init__(self, source):
+        self.source = source
+
+    def apply(self, sim):
+        sim.world.sources[self.source].wedge_prone = True
+
+    def clear(self, sim):
+        source = sim.world.sources[self.source]
+        source.wedge_prone = False
+        source.quality = 'good'
 
 
 class BufferSlack(Fault):
