@@ -28,16 +28,8 @@ Reference print `T0 | T4 T6 | T3`, each fault injected just before the trigger l
 | tool change T6 | deformed T6 | no_effect |  |
 | tool change T3 | clog head 4 | resumed | extruder[3]: state: load_extruding, error: move_extrude! Head 4: the stock feeder pushed the filament to the head but the extruder could not grip it. Pull the filament out, cut the tip clean at an angle, check the nozzle |
 | tool change T3 | deformed stock T3 | resumed | extruder[3]: state: load_extruding, error: move_extrude! Head 4: the stock feeder pushed the filament to the head but the extruder could not grip it. Pull the filament out, cut the tip clean at an angle, check the nozzle |
-| layer 2 start | snag T4 58mm | no_effect |  |
-| layer 2 start | clog head 3 | no_effect |  |
-| layer 2 start | deformed T4 | no_effect |  |
-| layer 2 start | snag T6 58mm | no_effect |  |
-| layer 2 start | clog head 4 | resumed | extruder[3]: state: load_extruding, error: move_extrude! Head 4: the stock feeder pushed the filament to the head but the extruder could not grip it. Pull the filament out, cut the tip clean at an angle, check the nozzle |
-| layer 2 start | deformed T6 | no_effect |  |
-| layer 3 start | clog head 4 | resumed | extruder[3]: state: load_extruding, error: move_extrude! Head 4: the stock feeder pushed the filament to the head but the extruder could not grip it. Pull the filament out, cut the tip clean at an angle, check the nozzle |
-| layer 3 start | deformed stock T3 | resumed | extruder[3]: state: load_extruding, error: move_extrude! Head 4: the stock feeder pushed the filament to the head but the extruder could not grip it. Pull the filament out, cut the tip clean at an angle, check the nozzle |
 
-**30 cases, 10 no effect, 20 resumed, 0 stuck.**
+**22 cases, 5 no effect, 17 resumed, 0 stuck.**
 
 ## M8 disconnect sweep
 

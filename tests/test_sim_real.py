@@ -169,6 +169,9 @@ class FixtureTest(unittest.TestCase):
         self.end_to_end(files)
 
     def test_the_disconnect_and_power_loss_subsets_on_the_first_fixture(self):
+        if not FULL:
+            self.skipTest('slow (4 real-file runs); BMCU_SIM_FULL=1 runs it. The trimmed '
+                          'synthetic file covers the same code by default')
         files = fixture_files()
         if not files:
             self.skipTest('no real fixtures in tests/sim/fixtures/real/')

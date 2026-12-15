@@ -24,6 +24,7 @@ from sim import faults as F  # noqa: E402
 from sim import checks  # noqa: E402
 from sim.runner import Sim  # noqa: E402
 
+FULL = bool(os.environ.get('BMCU_SIM_FULL'))   # more cases (and a slower run)
 PLAN = [[0], [4, 6], [3]]
 SPOOLS = {0: 'PLA grey', 4: 'PLA red', 6: 'PLA black', 3: 'PLA white'}
 MAX_RESUMES = 2
@@ -61,9 +62,10 @@ CASES = (
     [('tool change T4', f) for f in ('snag T4 58mm', 'clog head 3', 'deformed T4')] +
     [('tool change T6', f) for f in ('snag T6 58mm', 'clog head 4', 'deformed T6')] +
     [('tool change T3', f) for f in ('clog head 4', 'deformed stock T3')] +
-    [('layer 2 start', f) for f in ('snag T4 58mm', 'clog head 3', 'deformed T4',
-                                    'snag T6 58mm', 'clog head 4', 'deformed T6')] +
-    [('layer 3 start', f) for f in ('clog head 4', 'deformed stock T3')]
+    ([('layer 2 start', f) for f in ('snag T4 58mm', 'clog head 3', 'deformed T4',
+                                     'snag T6 58mm', 'clog head 4', 'deformed T6')] +
+     [('layer 3 start', f) for f in ('clog head 4', 'deformed stock T3')]
+     if FULL else [])      # BMCU_SIM_FULL=1: the mid-print layer starts too
 )
 
 
@@ -101,7 +103,6 @@ def run_case(trigger_name, fault_name):
 
 PLAN2 = [[0], [4, 6], [5], [6, 0]]
 SPOOLS2 = {0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue', 6: 'PLA black'}
-FULL = bool(os.environ.get('BMCU_SIM_FULL'))
 
 
 def _load_print(sim, plan, spools, path):
