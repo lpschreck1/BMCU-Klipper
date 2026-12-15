@@ -314,10 +314,24 @@ class ResumeRefusalMessageTest(unittest.TestCase):
     def test_the_helper_exiting_names_the_helper_or_the_cable(self):
         self.assertRegex(self.refused_text(F.HelperExit(None)), r'(?i)usb cable|helper')
 
-    @unittest.expectedFailure       # FINDINGS.md F26
     def test_f26_a_timeout_at_resume_after_a_short_glitch_says_what_to_check(self):
         self.assertRegex(self.refused_text(F.BmcuDisconnect(3.0)),
                          r'(?i)usb|cable|plug|connection|helper')
+
+    def test_f26_negative_control_the_old_pattern_leaves_the_timeout_bare(self):
+        import re
+        from unittest import mock
+        old = re.compile(r'DEVICE_OFFLINE|serial port is not ready|sidecar hangup|is offline|'
+                         r'control plane did not resume|sidecar IPC unavailable', re.I)
+        with mock.patch.object(M, '_BMCU_LINK_LOST', old):
+            text = self.refused_text(F.BmcuDisconnect(3.0))
+        self.assertNotRegex(text, r'(?i)usb|cable')
+
+    def test_f26_the_runtime_config_refusal_after_an_unplug_names_the_cable(self):
+        text = M._with_stock_feed_hint(
+            'bmcu0 runtime configuration could not synchronize before the required '
+            'BMCU operation')
+        self.assertRegex(text, r'(?i)usb cable')
 
 
 if __name__ == '__main__':

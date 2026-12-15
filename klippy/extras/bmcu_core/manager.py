@@ -48,7 +48,9 @@ _SNAPMAKER_EXTRUDER_ERROR = re.compile(r'extruder\[(\d+)\][^!]*error:\s*move_ext
 
 _BMCU_LINK_LOST = re.compile(
     r'DEVICE_OFFLINE|serial port is not ready|sidecar hangup|is offline\b|'
-    r'control plane did not resume|sidecar IPC unavailable', re.IGNORECASE)
+    r'control plane did not resume|sidecar IPC unavailable|'
+    r'BMCU request timeout type=|runtime configuration could not synchronize',
+    re.IGNORECASE)
 _BMCU_LINK_HINT = (
     'The BMCU lost its USB connection, or its transport helper stopped. Check '
     "the BMCU's USB cable and hub; BMCU reconnects by itself within a few "
