@@ -2,7 +2,7 @@
 
 Reference print `T0 | T4 T6 | T3`, each fault injected just before the trigger line, then the user clears it and presses Resume (up to 2 times). Regenerate with `python tests/sim/sweep.py --write`.
 
-`no_effect` for BMCU faults at a tool change or layer start means BMCU had already loaded that source in the background (it prestages while the previous tool prints), so the fault came too late; the faults that matter for BMCU loads are the `print start` and `auto feed` rows. `deformed` and `clog` clears model the user hand-feeding the filament through (faults.py).
+`no_effect` for BMCU faults at a tool change or layer start means BMCU had already loaded that source in the background (it prestages while the previous tool prints), so the fault came too late; the faults that matter for BMCU loads are the `print start` and `auto feed` rows. `deformed` and `clog` clears model the user hand-feeding the filament through (faults.py). This is the default subset: `BMCU_SIM_FULL=1` adds the `layer start` rows here and more phases below, and its output is not compared with this file.
 
 | Trigger | Fault | Outcome | First pause message |
 |---|---|---|---|

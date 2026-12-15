@@ -406,7 +406,9 @@ def render(sections):
              'loaded that source in the background (it prestages while the previous tool prints), '
              'so the fault came too late; the faults that matter for BMCU loads are the '
              '`print start` and `auto feed` rows. `deformed` and `clog` clears model the user '
-             'hand-feeding the filament through (faults.py).', '']
+             'hand-feeding the filament through (faults.py). This is the default subset: '
+             '`BMCU_SIM_FULL=1` adds the `layer start` rows here and more phases below, and '
+             'its output is not compared with this file.', '']
     lines += _table(first, 'Trigger', 'First pause message')
     lines += ['', _totals(first)]
     for title, intro, rows in sections[1:]:

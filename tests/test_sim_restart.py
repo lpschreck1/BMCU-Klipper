@@ -3,7 +3,7 @@
 ``Sim.restart(kind, at)`` throws away the fake Klipper, the Snapmaker modules and the BMCU
 manager and builds new ones over the same world and state directory. These tests check the
 machinery (what survives a restart, what does not), the power-loss resume model, and the
-findings F11-F12 (``expectedFailure``; see tests/sim/FINDINGS.md).
+findings F8, F11 and F12 (regression tests now; see tests/sim/FINDINGS.md).
 """
 import json
 import os
@@ -180,7 +180,7 @@ class RestartSweepTest(unittest.TestCase):
 
 
 class Findings(unittest.TestCase):
-    """Fail today; rows F8, F11 and F12 of tests/sim/FINDINGS.md."""
+    """Regression tests for rows F8, F11 and F12 of tests/sim/FINDINGS.md."""
 
     def test_f11_the_first_print_after_a_klipper_restart_is_not_refused(self):
         outcome, detail = sweep.run_restart_case('klipper', F.Idle(300.0))

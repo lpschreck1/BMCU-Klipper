@@ -6,7 +6,8 @@ landed in the patch there is also a *negative control*: the same scenario with t
 switched off (``mock.patch``) must fail the way the original incident did. That proves the
 simulator would have caught the bug.
 
-Scenarios that expose a bug are ``expectedFailure`` and listed in tests/sim/FINDINGS.md.
+A scenario that exposes a bug is an ``expectedFailure`` plus a row in tests/sim/FINDINGS.md,
+and becomes an ordinary regression test when the bug is fixed.
 """
 import unittest
 from unittest import mock

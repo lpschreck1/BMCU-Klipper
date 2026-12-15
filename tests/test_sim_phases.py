@@ -2,7 +2,8 @@
 
 The phase triggers fire on simulated state (world, fake firmware, fake feeder); the tests
 here check each fires at the phase it names. The ``Findings`` classes are scenarios that
-expose a bug (``expectedFailure``, rows F5-F10 in tests/sim/FINDINGS.md).
+exposed a bug (rows F5-F10 of tests/sim/FINDINGS.md); they were ``expectedFailure`` until the
+fixes landed and are regression tests now.
 """
 import unittest
 from unittest import mock
@@ -195,7 +196,8 @@ class SweepOutcomesTest(unittest.TestCase):
 
 
 class Findings(unittest.TestCase):
-    """Scenarios that fail today. Each is expectedFailure and has a FINDINGS.md row."""
+    """Regression tests for rows F5-F10 of tests/sim/FINDINGS.md (each was an
+    expectedFailure until its fix landed)."""
 
     def disconnect(self, trigger, duration, actions=('replug',)):
         sim = make_sim(self)

@@ -2,11 +2,23 @@
 
 F1-F4 came from plan 1 (M1-M7); F5 onwards from plan 2 (`docs/dev/SIMULATOR_PLAN_2.md`).
 
-Bugs and gaps the simulator exposed in `klippy/extras/bmcu_core/`. They were not fixed in
-the simulator work (plan section 7). **F1-F4 were fixed afterwards in `ed4381b`**; their
-`expectedFailure` markers are removed and the tests now pass as ordinary regression tests.
-The table below keeps the original description of each bug. A fix to F2 also changed the
-`ENDPOINT_NOT_REACHED` text, so `SWEEP.md` was regenerated.
+Bugs and gaps the simulator exposed in `klippy/extras/bmcu_core/`. The simulator work itself
+did not fix them (plan section 7: a bug is an `expectedFailure` test plus a row here).
+
+**Status (2026-12-15): F1-F24 are all fixed.** F1-F4 in `ed4381b`; F5-F24 on the
+`claude-fixes` branch (merged into `simulator`), some found by the simulator (F1-F14) and some
+first seen on the real printer and then reproduced here (F15-F24). The tests that were
+`expectedFailure` are now ordinary regression tests, and most have a negative control that
+switches the fix off. The table keeps each bug's original description. Still open:
+
+* **F13, the 5.6 minutes**: the message is fixed, but Snapmaker's own extrude test still
+  retries for about 5 minutes before the print pauses.
+* **Not modelled** (see "Coverage gaps"), so findings there would be invisible.
+* **The fixes are only as good as the model**: e.g. the coil drift behind F22 is a uniform
+  offset (`faults.CoilDrift`), and the printer's real drift was 1078 and 2318 counts on two
+  heads. A scenario that is green here is evidence, not proof.
+
+Default runs use a representative subset; `BMCU_SIM_FULL=1` runs the rest (see `README.md`).
 
 "Confidence" says how sure we are that the behaviour is a production bug and not a
 simulator artefact: **high** = the code path is read-through and the failure follows from
@@ -73,6 +85,12 @@ the source; **medium** = plausible on a printer but the physical trigger is mode
   switched off through `mock.patch`. See the `test_without_*` tests in `test_sim_scenarios.py`.
   Incident 7's old behaviour is the preload-clear setting off.
 
-## Resume sweep (M6)
+* **Not run by default**: the M6 `layer 2/3 start` rows, the M8 30 s unplug, extra disconnect
+  phases, the M9 points not in the default subset, the cable-glitch/power-cut runs on the real
+  fixtures and the untrimmed-originals check all need `BMCU_SIM_FULL=1`.
 
-See `tests/sim/SWEEP.md` for the full table; unresumable combinations are listed there.
+## Sweeps
+
+See `tests/sim/SWEEP.md` for the tables (M6 resume sweep, M8 disconnects / staging faults /
+helper death, M9 restarts). On the merged code every default case finishes: none is stuck and
+none finishes dirty.
