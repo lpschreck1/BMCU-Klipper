@@ -681,13 +681,13 @@ class ResumeAfterFailedLoadTest(unittest.TestCase):
     def test_failed_tool_change_head_gets_its_filament_info(self):
         with self.assertLogs(level='INFO'):
             self.assertTrue(self.manager._prepare_u1_resume_projection())
-        self.endpoint.sync_active_filament.assert_called_once_with({'material': 'PLA', 'channel': 0})
+        self.endpoint.sync_active_filament.assert_called_once_with({'material': 'PLA', 'channel': 0}, quiesce_timeout=mock.ANY)
 
     def test_loaded_route_wins(self):
         self.loaded = [(self.device, 1)]
         with self.assertLogs(level='INFO'):
             self.manager._prepare_u1_resume_projection()
-        self.endpoint.sync_active_filament.assert_called_once_with({'material': 'PLA', 'channel': 1})
+        self.endpoint.sync_active_filament.assert_called_once_with({'material': 'PLA', 'channel': 1}, quiesce_timeout=mock.ANY)
 
     def test_real_runout_is_left_alone(self):
         self.device.status['present'] = [0, 1, 1, 1]

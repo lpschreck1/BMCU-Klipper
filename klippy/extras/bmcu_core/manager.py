@@ -36,6 +36,7 @@ class BMCUError(RuntimeError):
 
 _GCODE_REQUIRED = object()
 PRINT_PLAN_SCHEMA = 1
+RESUME_RFID_WAIT_S = 12.0   # how long a Resume waits for Snapmaker's RFID card read to end
 U1_NATIVE_TOOL_COUNT = 4
 U1_LOGICAL_TOOL_LIMIT = 32
 # How long print start waits for a planner that is still scanning a large file.
@@ -1749,7 +1750,11 @@ class BMCUManager(object):
                 logging.info('BMCU resume: %s Channel %d has no filament; leaving Head %d '
                              'to the runout handling', device.name, channel + 1, head + 1)
                 return False
-            endpoint.sync_active_filament(self._channel_metadata(device, channel))
+            # Snapmaker reads the RFID card for about 8 s after filament goes back into the
+            # Head (2026-12-01: a Resume 8 s after the re-insert gave up at 3 s and was
+            # refused with 'not edit filament'), so wait that long on a Resume.
+            endpoint.sync_active_filament(self._channel_metadata(device, channel),
+                                          quiesce_timeout=RESUME_RFID_WAIT_S)
             logging.info('BMCU resume: Head %d filament info set from %s Channel %d so '
                          'the printer can resume it', head + 1, device.name, channel + 1)
             return True

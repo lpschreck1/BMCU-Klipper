@@ -321,6 +321,96 @@ def run_restart_section(cases):
     return rows
 
 
+def run_combo(first_trigger, first_fault, second_fault, kind=None):
+    """Two faults: ``first_fault`` pauses the print; ``second_fault`` fires as the user presses
+    Resume (``Resume(1)``). ``kind`` is ``'klipper'`` or ``'power'`` when the second fault is a
+    restart, so the user follows the matching recovery. Returns ``(outcome, detail)``."""
+    sim = Sim.reference_machine()
+    try:
+        sim.boot(15.0)
+        sim.setup_u1()
+        sim.load_spools(SPOOLS2)
+        sim.slice(PLAN2)
+        sim.inject(first_trigger, first_fault)
+        sim.inject(F.Resume(1), second_fault)
+        actions = ('clear_fault', 'replug', 'confirm_routes')
+        sim.start()
+        state = sim.run_until_stopped()
+        if state != 'paused':
+            return 'no_effect', 'the first fault did not pause the print (%s)' % state
+        first = sim.print_stats.message
+        checks._apply_actions(sim, actions[:1])
+        refusal = ''
+        try:
+            state = sim.user.resume()
+        except Exception as exc:          # the printer refused the Resume itself
+            state, refusal = 'refused', str(exc)
+        restart_index = len(sim.tool_changes)
+        if state == 'restarted':
+            if kind == 'power':
+                sim.user.confirm_routes()
+                sim.power_loss_restore()
+                outcome = checks.recover(sim, actions, start=False)
+            else:
+                sim.user.confirm_routes()
+                outcome = _start_again(sim, actions)
+        else:
+            outcome = checks.recover(sim, actions, start=False)
+        if outcome.state == 'complete':
+            outcome.problems.extend(checks.verify(sim))
+            if state == 'restarted':
+                outcome.problems.extend(checks.tool_change_problems(
+                    sim, sim.planned_tool_changes(), restart_index, kind or 'klipper'))
+        if outcome.state != 'complete':
+            return 'stuck', '; '.join(outcome.problems) or first
+        if outcome.problems:
+            return 'dirty', '; '.join(outcome.problems)
+        return 'resumed', (refusal and 'Resume refused: %s' % refusal[:150]) or first
+    except Exception as exc:
+        return 'stuck', 'sim error: %r' % (exc,)
+    finally:
+        sim.close()
+
+
+def _combo_cases():
+    firsts = [
+        ('clog head 3 at print start', lambda: F.GcodeLine('BMCU_AUTO_FEED EXTRUDER=2'),
+         lambda: F.Clog(2)),
+        ('snag T4 at load 50 mm', lambda: F.BmcuMoving('bmcu0', 'load', 50),
+         lambda: F.Snag('bmcu0', 120.0)),
+        ('deformed T5 at the prestage', lambda: F.Prestaging(5),
+         lambda: F.DeformedTip('bmcu1')),
+    ]
+    seconds = [
+        ('cable glitch 3 s', lambda: F.BmcuDisconnect(3.0), None),
+        ('cable out until replug', lambda: F.BmcuDisconnect(None), None),
+        ('helper exit', lambda: F.HelperExit(None), None),
+        ('another head clogs', lambda: F.Clog(3), None),
+        ('Klipper restart', lambda: F.Restart('klipper'), 'klipper'),
+        ('power cut', lambda: F.Restart('power'), 'power'),
+    ]
+    cases = []
+    for first_name, trigger, fault in firsts:
+        for second_name, second, kind in seconds:
+            cases.append((first_name, 'then at Resume: %s' % second_name, trigger, fault,
+                          second, kind))
+    if not FULL:       # a representative subset; BMCU_SIM_FULL=1 runs all 18
+        keep = {('clog head 3 at print start', 'cable glitch 3 s'),
+                ('clog head 3 at print start', 'helper exit'),
+                ('clog head 3 at print start', 'power cut'),
+                ('snag T4 at load 50 mm', 'cable out until replug')}
+        cases = [c for c in cases if (c[0], c[1].split(': ')[1]) in keep]
+    return cases
+
+
+def run_combo_section(cases):
+    rows = []
+    for first, second, trigger, fault, second_fault, kind in cases:
+        outcome, detail = run_combo(trigger(), fault(), second_fault(), kind)
+        rows.append((first, second, outcome, detail))
+    return rows
+
+
 SECTIONS = [
     ('M8 disconnect sweep',
      'A BMCU cable glitch (3 s) and a cable that stays out until the user replugs it (the '
@@ -375,6 +465,14 @@ def run_sweep(full=None):
                      'match the world or be UNCERTAIN; at the end no tool change may be '
                      'skipped or repeated.',
                      run_restart_section(_restart_cases())))
+    sections.append(('M11 two faults',
+                     'A first fault pauses the print (a clog at print start, a snag at the T4 '
+                     'load, a deformed tip at the T5 prestage); the second hits as the user '
+                     'presses Resume (a cable glitch or unplug, the helper exiting, a clog on '
+                     'another head, a Klipper restart, a power cut). The user fixes what is '
+                     'physically wrong, replugs, confirms routes and resumes, or after a '
+                     'restart starts again / takes the power-loss resume.',
+                     run_combo_section(_combo_cases())))
     return sections
 
 

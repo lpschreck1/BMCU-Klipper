@@ -110,3 +110,18 @@ Outcomes: `no_effect` (finished without pausing), `resumed` (paused, fix + Resum
 | state file truncated at boot | power restart | no_effect |  |
 
 **10 cases, 10 no effect, 0 resumed, 0 stuck.**
+
+## M11 two faults
+
+A first fault pauses the print (a clog at print start, a snag at the T4 load, a deformed tip at the T5 prestage); the second hits as the user presses Resume (a cable glitch or unplug, the helper exiting, a clog on another head, a Klipper restart, a power cut). The user fixes what is physically wrong, replugs, confirms routes and resumes, or after a restart starts again / takes the power-loss resume.
+
+Outcomes: `no_effect` (finished without pausing), `resumed` (paused, fix + Resume finished it), `stuck` (no user action finished it), `dirty` (finished, but the shared checks of `sim/checks.py` failed: BMCU and the world disagree, a lock was left, or a head printed dry).
+
+| Point | Fault | Outcome | First pause message / problem |
+|---|---|---|---|
+| clog head 3 at print start | then at Resume: cable glitch 3 s | resumed | Resume refused: BMCU request timeout type=0x03 id=68 |
+| clog head 3 at print start | then at Resume: helper exit | resumed | Resume refused: BMCU bmcu0 transport sidecar is offline. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU r |
+| clog head 3 at print start | then at Resume: power cut | resumed | U1_TOOLHEAD_NOT_LOADED: Head 3 saw no convincing downstream start-to-finish coil response during the normal BEFORE_ON_USE path (path_delta=0.0, gentle_required>=400.0) after 2 final read(s). BMCU pressure and Head motion |
+| snag T4 at load 50 mm | then at Resume: cable out until replug | resumed | Resume refused: bmcu0 runtime configuration could not synchronize before the required BMCU operation |
+
+**4 cases, 0 no effect, 4 resumed, 0 stuck.**

@@ -292,5 +292,33 @@ class Findings(unittest.TestCase):
         self.assertLessEqual(max(sim.dry_mm().values()), checks.DRY_TOLERANCE_MM)
 
 
+class ResumeRefusalMessageTest(unittest.TestCase):
+    """A Resume refused because the BMCU link is gone must say what to check (F26)."""
+
+    def refused_text(self, second_fault):
+        sim = make_sim(self)
+        sim.inject(F.GcodeLine('BMCU_AUTO_FEED EXTRUDER=2'), F.Clog(2))
+        sim.inject(F.Resume(1), second_fault)
+        sim.start()
+        self.assertEqual(sim.run_until_stopped(), 'paused')
+        sim.user.clear_fault()
+        try:
+            sim.user.resume()
+        except Exception as exc:
+            return str(exc)
+        self.fail('Resume was not refused')
+
+    def test_an_unplugged_cable_names_the_cable(self):
+        self.assertRegex(self.refused_text(F.BmcuDisconnect(None)), r'(?i)usb cable')
+
+    def test_the_helper_exiting_names_the_helper_or_the_cable(self):
+        self.assertRegex(self.refused_text(F.HelperExit(None)), r'(?i)usb cable|helper')
+
+    @unittest.expectedFailure       # FINDINGS.md F26
+    def test_f26_a_timeout_at_resume_after_a_short_glitch_says_what_to_check(self):
+        self.assertRegex(self.refused_text(F.BmcuDisconnect(3.0)),
+                         r'(?i)usb|cable|plug|connection|helper')
+
+
 if __name__ == '__main__':
     unittest.main()

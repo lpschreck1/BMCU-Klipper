@@ -9,6 +9,7 @@ simulator would have caught the bug.
 A scenario that exposes a bug is an ``expectedFailure`` plus a row in tests/sim/FINDINGS.md,
 and becomes an ordinary regression test when the bug is fixed.
 """
+import sys
 import unittest
 from unittest import mock
 
@@ -704,13 +705,20 @@ class Incident12RfidScanAfterInsertTest(unittest.TestCase):
         sim.settle(0.5)                                                  # the sensor reports it
         return sim
 
+    def test_negative_control_with_the_old_3_second_wait_resume_is_refused(self):
+        sim = self.fail_the_load_then_reinsert(scan_s=8.0)
+        old = M.BMCUManager.__module__
+        with mock.patch.object(sys.modules[old], 'RESUME_RFID_WAIT_S', 3.0):
+            with self.assertRaises(CommandError) as ctx:
+                sim.user.resume()
+        self.assertIn('not edit filament', str(ctx.exception))
+
     def test_the_reader_is_busy_after_the_insert(self):
         sim = self.fail_the_load_then_reinsert(scan_s=8.0)
         self.assertEqual(sim.printer.lookup_object('filament_detect').get_status()['state'][2], 1)
         sim.settle(9.0)
         self.assertEqual(sim.printer.lookup_object('filament_detect').get_status()['state'][2], 0)
 
-    @unittest.expectedFailure       # FINDINGS.md F25
     def test_resume_right_after_the_reinsert_is_not_refused(self):
         sim = self.fail_the_load_then_reinsert(scan_s=8.0)
         self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
@@ -721,14 +729,13 @@ class Incident12RfidScanAfterInsertTest(unittest.TestCase):
         sim.settle(9.0)
         self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
 
-    def test_a_second_resume_after_the_scan_works(self):
+    def test_negative_control_with_the_old_wait_a_second_resume_works_like_on_the_printer(self):
         sim = self.fail_the_load_then_reinsert(scan_s=8.0)
-        try:
-            sim.user.resume()
-        except CommandError:
-            pass
-        sim.settle(10.0)
-        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        with mock.patch.object(sys.modules[M.BMCUManager.__module__], 'RESUME_RFID_WAIT_S', 3.0):
+            with self.assertRaises(CommandError):
+                sim.user.resume()
+            sim.settle(10.0)
+            self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
 
 
 class FoundByTheSimulatorTest(unittest.TestCase):

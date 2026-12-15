@@ -2703,7 +2703,7 @@ class SnapmakerU1Endpoint(Endpoint):
             fields += ('filament_spool_id',)
         return fields
 
-    def _wait_native_filament_quiescent(self, required=None):
+    def _wait_native_filament_quiescent(self, required=None, timeout=None):
         if required is None:
             required = self.native_feeder_takeover_enabled()
         detector = self.printer.lookup_object('filament_detect', None)
@@ -2716,12 +2716,13 @@ class SnapmakerU1Endpoint(Endpoint):
             if required:
                 raise EndpointError('U1 filament_detect status API is unavailable')
             return False
-        try:
-            timeout = float(self.get('u1_rfid_quiesce_timeout', 3.0) or 3.0)
-        except (TypeError, ValueError):
-            raise EndpointError('invalid u1_rfid_quiesce_timeout')
-        if not 0.1 <= timeout <= 10.0:
-            raise EndpointError('u1_rfid_quiesce_timeout must be 0.1..10.0 seconds')
+        if timeout is None:
+            try:
+                timeout = float(self.get('u1_rfid_quiesce_timeout', 3.0) or 3.0)
+            except (TypeError, ValueError):
+                raise EndpointError('invalid u1_rfid_quiesce_timeout')
+            if not 0.1 <= timeout <= 10.0:
+                raise EndpointError('u1_rfid_quiesce_timeout must be 0.1..10.0 seconds')
         reactor = self.manager.reactor
         deadline = reactor.monotonic() + timeout
         idle_reads = 0
@@ -2767,9 +2768,9 @@ class SnapmakerU1Endpoint(Endpoint):
         self._native_cache_dirty = False
         return True
 
-    def sync_active_filament(self, metadata):
+    def sync_active_filament(self, metadata, quiesce_timeout=None):
         head = self._head()
-        self._wait_native_filament_quiescent()
+        self._wait_native_filament_quiescent(timeout=quiesce_timeout)
 
         raw_material = str(metadata.get('material', '') or '').strip()
         material = ('Unknown' if not raw_material or
