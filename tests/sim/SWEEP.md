@@ -119,9 +119,9 @@ Outcomes: `no_effect` (finished without pausing), `resumed` (paused, fix + Resum
 
 | Point | Fault | Outcome | First pause message / problem |
 |---|---|---|---|
-| clog head 3 at print start | then at Resume: cable glitch 3 s | resumed | Resume refused: BMCU request timeout type=0x03 id=68 |
+| clog head 3 at print start | then at Resume: cable glitch 3 s | resumed | Resume refused: BMCU request timeout type=0x03 id=68. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU reco |
 | clog head 3 at print start | then at Resume: helper exit | resumed | Resume refused: BMCU bmcu0 transport sidecar is offline. The BMCU lost its USB connection, or its transport helper stopped. Check the BMCU's USB cable and hub; BMCU r |
 | clog head 3 at print start | then at Resume: power cut | resumed | U1_TOOLHEAD_NOT_LOADED: Head 3 saw no convincing downstream start-to-finish coil response during the normal BEFORE_ON_USE path (path_delta=0.0, gentle_required>=400.0) after 2 final read(s). BMCU pressure and Head motion |
-| snag T4 at load 50 mm | then at Resume: cable out until replug | resumed | Resume refused: bmcu0 runtime configuration could not synchronize before the required BMCU operation |
+| snag T4 at load 50 mm | then at Resume: cable out until replug | resumed | Resume refused: bmcu0 runtime configuration could not synchronize before the required BMCU operation. The BMCU lost its USB connection, or its transport helper stoppe |
 
 **4 cases, 0 no effect, 4 resumed, 0 stuck.**
