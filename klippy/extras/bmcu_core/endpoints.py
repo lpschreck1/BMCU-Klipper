@@ -3539,6 +3539,65 @@ class SnapmakerU1Endpoint(Endpoint):
             self._head() + 1)
         return True
 
+    U1_FEED_POSITION_MIN_Z = 2.0
+
+    def _stock_feed_position(self):
+        """Snapmaker's own feed position (load_position_x/y, at the front), or None
+        when the Head must not go there.
+
+        The way there crosses the bed. That is safe with no print running, or while
+        a print has not reached its first layer (the slicers report
+        CURRENT_LAYER=0 until then). Later the hot nozzle would be dragged over the
+        part, so the filament is fed at the discard position, behind the bed. An
+        unknown layer counts as later."""
+        feeder = self._native_feeder_object(strict=False)
+        x = _coerce_finite_float(getattr(feeder, '_feed_load_position_x', None))
+        y = _coerce_finite_float(getattr(feeder, '_feed_load_position_y', None))
+        if x is None or y is None:
+            return None
+        now = self.manager.reactor.monotonic()
+        if self.manager._print_state() in ('printing', 'paused', 'pause'):
+            try:
+                stats = self.printer.lookup_object('print_stats', None)
+                layer = stats.get_status(now)['info']['current_layer']
+            except Exception:
+                layer = None
+            if layer is None or int(layer) != 0:
+                return None
+        try:
+            status = self.printer.lookup_object('toolhead').get_status(now)
+            if ('z' in str(status.get('homed_axes', '')).lower() and
+                    float(status['position'][2]) < self.U1_FEED_POSITION_MIN_Z):
+                return None
+        except Exception:
+            return None
+        return x, y
+
+    def prepare_feed_position(self, material='', temperature_profile=None):
+        """Where the Head waits while BMCU feeds up to its sensor: where the stock
+        feeder does it when that is safe, else the discard position. Follow with
+        prepare_load_position() once the filament has arrived."""
+        if not self._native_hotend_sequences_enabled():
+            return False
+        context = self._active_load_context(material, temperature_profile)
+        if bool(context.get('discard_position_prepared', False)):
+            return False
+        self._ensure_xy_homed()
+        position = self._stock_feed_position()
+        if position is None:
+            return self.prepare_load_position(material, temperature_profile)
+        self._run('SAVE_GCODE_STATE NAME=BMCU_FEED_POSITION')
+        try:
+            # Y first, as the stock feeder does
+            self._run('G90\nG0 Y%.3f F18000\nG0 X%.3f F18000' %
+                      (position[1], position[0]))
+        finally:
+            self._run('RESTORE_GCODE_STATE NAME=BMCU_FEED_POSITION MOVE=0')
+        logging.info(
+            'BMCU Snapmaker Head %d feeding at the stock position X%.0f Y%.0f',
+            self._head() + 1, position[0], position[1])
+        return True
+
     def load_ready(self, material='', temperature_profile=None):
 
         if not self._native_hotend_sequences_enabled():
