@@ -28,7 +28,7 @@ class StockPrintAfterRestartTest(unittest.TestCase):
     def stock_print_after(self, kind):
         sim = make_sim(self, [[0], [4, 6], [3]],
                        {0: 'PLA grey', 4: 'PLA red', 6: 'PLA black', 3: 'PLA white'})
-        sim.restart(kind, at=F.Idle(300.0))
+        sim.restart(kind, at=F.Idle(330.0))
         sim.start()
         self.assertEqual(sim.run_until_stopped(), 'restarted')
         sim.settle(20.0)
@@ -58,7 +58,7 @@ class StockPrintAfterRestartTest(unittest.TestCase):
     def test_a_power_loss_resume_keeps_its_plan(self):
         sim = make_sim(self, [[0], [4, 6], [3]],
                        {0: 'PLA grey', 4: 'PLA red', 6: 'PLA black', 3: 'PLA white'})
-        sim.restart('power', at=F.Idle(300.0))
+        sim.restart('power', at=F.Idle(330.0))
         sim.start()
         self.assertEqual(sim.run_until_stopped(), 'restarted')
         sim.settle(20.0)

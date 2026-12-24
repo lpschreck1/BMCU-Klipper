@@ -102,7 +102,8 @@ def u1_tip_movement_defaults():
     return defaults
 
 def u1_load_gcode_default():
-
+    # Purge handling as in Snapmaker's INNER_FLUSH_FILAMENT: 5 s at full fan, cut,
+    # wipe, and the shake last, so what the wiper pulls loose does not stay on it.
     return (
         'MOVE_TO_DISCARD_FILAMENT_POSITION\n'
         'M204 S10000\n'
@@ -114,13 +115,13 @@ def u1_load_gcode_default():
         'G1 E-0.500\n'
         'M400\n'
         'M106 S255\n'
-        'G4 P500\n'
-        'M107\n'
-        'M109 S{load_temp}\n'
-        'M400\n'
+        'G4 P5000\n'
         'INNER_CUTOFF_BASE_DISCARD\n'
+        'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4\n'
         'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
-        'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4'
+        'M400\n'
+        'M107\n'
+        'M109 S{load_temp}'
     )
 
 def u1_tip_profile_defaults():
@@ -3261,10 +3262,10 @@ class SnapmakerU1Endpoint(Endpoint):
                 self._run('M109 T%d S%.1f A0' % (self._head(), target))
                 if load_temp > target + 0.5:
 
-                    self._run('INNER_DISCARD_FILAMENT_BASE_DISCARD')
                     self._run(
-                        'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4',
-                        wait_moves=False)
+                        'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4')
+                    self._run('INNER_DISCARD_FILAMENT_BASE_DISCARD',
+                              wait_moves=False)
                     self._run('M400', wait_moves=False)
                     logging.info(
                         'BMCU Snapmaker Head %d post-cool nozzle wipe: '
@@ -3987,16 +3988,16 @@ class SnapmakerU1Endpoint(Endpoint):
                 self._run('G4 P%d' % round(cool_s * 1000.0), wait_moves=False)
             self._run(
                 'INNER_CUTOFF_BASE_DISCARD\n'
+                'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2\n'
                 'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
-                'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD\n'
                 'G90\n'
                 'M400')
         finally:
             if fan_changed:
                 self._run('M106 S%d' % previous_pwm, wait_moves=False)
         logging.info(
-            'BMCU Snapmaker Head %d cut and discard-shook tip blob before '
-            'silicone brush clean; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
+            'BMCU Snapmaker Head %d cut, wiped and shook off the tip '
+            'blob; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
             self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
 
     def cut_or_form_tip(self, material='', temperature_profile=None,
