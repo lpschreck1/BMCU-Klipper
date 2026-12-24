@@ -634,13 +634,16 @@ class AdoptIdentifiedRouteTest(unittest.TestCase):
         m._virtual_tool_for_source = lambda device, channel: 5
         m.loaded_tools = {}
         m._save_runtime = lambda: self.calls.append('save')
+        m._set_u1_tip_unverified = lambda device, channel, value: self.calls.append(
+            ('tip_unverified', channel, value))
         self.manager = m
 
     def test_records_loaded_route(self):
         self.manager._adopt_identified_u1_route(self.device, 1, object(), 2)
         # the hold (and its stock-feeder baseline) comes before the route reads LOADED
         self.assertEqual(self.calls, ['lock', 'exclusive', 'hold', ('mark_loaded', 1),
-                                      'commit', 'status', 'save', 'unlock'])
+                                      'commit', ('tip_unverified', 1, True),
+                                      'status', 'save', 'unlock'])
         self.assertEqual(self.manager.loaded_tools, {('bmcu0', 1): 5})
 
     def test_firmware_refusal_leaves_route_uncertain(self):

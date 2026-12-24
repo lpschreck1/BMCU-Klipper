@@ -311,6 +311,9 @@ class BMCUManager(object):
         # can only come from a file run from its top, so it is a new print and
         # may replace it even though Snapmaker already reports "printing".
         self._print_session_from_previous_boot = self.print_map_active
+        # Whether the first print after this start ran its file from the top (a new
+        # print) or from the middle (a power-loss resume). None until one starts.
+        self._first_print_from_top = None
         self._u1_map_backup = copy.deepcopy(session.get('u1_map_backup', {})) \
             if isinstance(session.get('u1_map_backup', {}), dict) else {}
         self._u1_used_backup = copy.deepcopy(session.get('u1_used_backup', {})) \
@@ -1666,8 +1669,12 @@ class BMCUManager(object):
             raise gcmd.error('printer RESUME handler is unavailable')
         pending = getattr(self.refill, 'manual_pending', None)
         if not isinstance(pending, dict):
-            self._prepare_u1_resume_projection()
-            head = self._u1_paused_head()
+            # Only for a paused print: the printer refuses any other RESUME, and by
+            # then this would already have touched the running print.
+            head = None
+            if self._print_state() in ('paused', 'pause'):
+                self._prepare_u1_resume_projection()
+                head = self._u1_paused_head()
             if head is not None:
                 # Snapmaker's RESUME refuses an empty Head ("eN filament runout")
                 # before its own auto-feed runs: load the BMCU source first.
@@ -1844,6 +1851,7 @@ class BMCUManager(object):
         original = self._u1_stock_feed_original
         if original is None:
             raise gcmd.error('stock SM_PRINT_AUTO_FEED handler is unavailable')
+        self._drop_stale_u1_plan_for_stock_print()
         if self._u1_resume_feed_runs_pending_recovery(gcmd):
             return None
         if self._u1_resume_feed_loads_bmcu_source(gcmd):
@@ -1863,6 +1871,30 @@ class BMCUManager(object):
             return original(gcmd)
         finally:
             self._u1_stock_feed_inner = False
+
+    def _drop_stale_u1_plan_for_stock_print(self):
+        """The BMCU plan of a print cut off by a Klipper restart or a power loss is
+        kept for a power-loss resume. A new print sliced without BMCU never replaces
+        it (no BMCU_PRINT_BEGIN), so its stock load was taken for part of the old
+        plan and BMCU filament stayed in the Head. A file run from its top that
+        reaches SM_PRINT_AUTO_FEED with the old plan still active is such a print."""
+        if (self._u1_stock_feed_inner or not self.print_map_active or
+                not getattr(self, '_print_session_from_previous_boot', False) or
+                getattr(self, '_first_print_from_top', None) is not True):
+            return False
+        logging.info('BMCU dropping the print plan from before the restart (job %s): '
+                     'a print without a BMCU plan has started',
+                     self.print_job_id or 'unknown')
+        # Snapmaker's live tool maps already belong to the new print: keep them.
+        previous = self.print_stock_reset_observed
+        self.print_stock_reset_observed = True
+        self._clear_print_session('a new print without a BMCU plan',
+                                  preserve_loaded=True)
+        if self.print_map_active:
+            self.print_stock_reset_observed = previous
+            return False
+        self._print_session_from_previous_boot = False
+        return True
 
     def _u1_resume_feed_runs_pending_recovery(self, gcmd):
         """Resuming a print whose BMCU load failed at print start: Snapmaker's resume
@@ -2982,6 +3014,9 @@ class BMCUManager(object):
 
     def _handle_print_started(self, *args):
         self._u1_cancel_requested = False
+        if (self._print_session_from_previous_boot and
+                self._first_print_from_top is None):
+            self._first_print_from_top = self._u1_current_sd_position()[0] == 0
         self._print_session_seen_active = True
         self._last_print_state = 'printing'
 
@@ -6498,7 +6533,7 @@ class BMCUManager(object):
                      record.get('device') != device.name)):
                 return False
             owner = {'device': '', 'device_uid': '', 'channel': -1,
-                     'route_state': 'EMPTY'}
+                     'route_state': 'EMPTY', 'tip_unverified': False}
         elif route_state == protocol.ROUTE_LOADED:
             occupied = self._routes_for_endpoint(
                 endpoint.name, (protocol.ROUTE_LOADED, protocol.ROUTE_UNCERTAIN))
@@ -6522,6 +6557,33 @@ class BMCUManager(object):
             raise
         self._u1_lease_dirty = True
         return True
+
+    def _set_u1_tip_unverified(self, device, channel, unverified):
+        """Record whether the tip of the filament loaded in a U1 Head may stop short
+        of the nozzle (identified there, not loaded by BMCU). Durable, so a restart
+        before the purge doesn't lose it."""
+        endpoint = self._endpoint_for_channel(device, channel)
+        if endpoint is None or endpoint.driver != 'snapmaker_u1':
+            return False
+        record = self._u1_ownership_record(endpoint.name)
+        if bool(record.get('tip_unverified', False)) == bool(unverified):
+            return False
+        record['tip_unverified'] = bool(unverified)
+        try:
+            self.state.save()
+        except Exception:
+            # Not worth failing a good load over; the value in memory still holds.
+            logging.exception('BMCU could not save the %s tip state', endpoint.name)
+        return True
+
+    def _u1_tip_unverified(self, device, channel):
+        endpoint = self._endpoint_for_channel(device, channel)
+        if endpoint is None or endpoint.driver != 'snapmaker_u1':
+            return False
+        record = self._u1_ownership_record(endpoint.name)
+        return bool(record.get('tip_unverified', False) and
+                    int(record.get('channel', -1)) == int(channel) and
+                    record.get('device') == device.name)
 
     def _reconcile_u1_route_ownership(self, endpoint):
         if endpoint.driver != 'snapmaker_u1':
@@ -12959,16 +13021,14 @@ class BMCUManager(object):
                     self._rearm_snapmaker_detached_tail_monitor(
                         device, channel, tool, endpoint)
                 if endpoint.driver == 'snapmaker_u1':
-                    unverified = self.__dict__.setdefault(
-                        '_u1_unverified_tip_routes', set())
-                    if (route_key in unverified and
+                    if (self._u1_tip_unverified(device, channel) and
                             hasattr(endpoint, 'prime_unknown_tip')):
                         # Identified, not loaded by BMCU: the tip may stop
                         # short of the nozzle (an interrupted load).
                         endpoint.prime_unknown_tip(
                             self._channel_metadata(device, channel).get(
                                 'material', ''))
-                    unverified.discard(route_key)
+                    self._set_u1_tip_unverified(device, channel, False)
                     self._mark_u1_head_prepared(
                         endpoint.get('head_index', -1),
                         source='already-loaded BMCU route selected during print')
@@ -13932,6 +13992,8 @@ class BMCUManager(object):
                     logging.exception(
                         'BMCU could not release U1 ownership after load preflight failure')
 
+        # BMCU loaded and primed it itself: the tip is at the nozzle.
+        self._set_u1_tip_unverified(device, channel, False)
         return True
 
     def _start_delegated_u1_pullback_locked(
@@ -16610,6 +16672,7 @@ class BMCUManager(object):
             self.loaded_tools[route_key] = int(tool)
             self.active_tool = int(tool)
             self._mark_print_route_loaded(device, channel, int(tool))
+            self._set_u1_tip_unverified(device, channel, False)
             self.prestaged.pop(route_key, None)
             self._u1_toolchange_resume_pending.clear()
 
@@ -17139,8 +17202,7 @@ class BMCUManager(object):
             self._commit_u1_route_ownership(device, channel, protocol.ROUTE_LOADED)
             self._uncertain_routes.discard(route_key)
             # Its tip position is unknown until it is purged to the nozzle.
-            self.__dict__.setdefault(
-                '_u1_unverified_tip_routes', set()).add(route_key)
+            self._set_u1_tip_unverified(device, channel, True)
             self.device_status_changed(device, previous, current)
             tool = self._virtual_tool_for_source(device, channel)
             if tool >= 0:

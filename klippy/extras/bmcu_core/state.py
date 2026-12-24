@@ -639,6 +639,8 @@ def _clean_u1_ownership(raw):
 
             'tail_detached': _clean_bool(
                 record.get('tail_detached'), False),
+            'tip_unverified': _clean_bool(
+                record.get('tip_unverified'), False),
 
             'tail_sensor_cleared': _clean_bool(
                 record.get('tail_sensor_cleared'), False),
