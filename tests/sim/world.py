@@ -81,6 +81,8 @@ class Source(object):
         self.buffer_slack_mm = 0.0    # filament stored in a compressed buffer (BufferSlack)
         self.wedge_prone = False      # WedgeOnStillGears fault
         self.pressed_still_s = 0.0    # time held against gears that stood still
+        self.miss_grabs = 0           # MissedGrabs fault: grabs still to be missed
+        self.missed_here = False      # missed, and not backed off since
 
     # positions along this source's path
     @property
@@ -294,7 +296,15 @@ class World(object):
         source = self.sources[source] if isinstance(source, str) else source
         source.stalled = False
         moved = self._apply(source, -abs(float(mm)))
+        if (source.missed_here and source.tip is not None and
+                source.gears_p - source.tip >= self.REGRAB_MM):
+            source.missed_here = False
+            source.miss_grabs -= 1
         return -moved
+
+    # MODEL (MissedGrabs): a tip the gears have missed keeps being missed until it is
+    # pulled this far off them and pushed in again
+    REGRAB_MM = 8.0
 
     def gear_move(self, head, mm):
         """The head's extruder gears move filament by ``mm`` (negative = back).
@@ -331,6 +341,9 @@ class World(object):
                 return moved, 0.0
             if source.quality != 'good' or item.clog:
                 return moved, 0.0                       # the gears miss the grab
+            if source.miss_grabs > 0 and source.tip < source.gears_p + 1.0:
+                source.missed_here = True
+                return moved, 0.0
             room = self._limit(source, True) - source.tip
             if source.spool_mm <= 0 and source.present:
                 room = 0.0

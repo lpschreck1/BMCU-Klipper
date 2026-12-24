@@ -176,6 +176,7 @@ class Feeder(object):
         self.auto_mode = [True] * FEED_CHANNELS
         self.config = {'auto_mode': self.auto_mode, 'load_finish': [False] * FEED_CHANNELS}
         self.config_path = '%s/%s_filament_feed.json' % (sim.tmp, module)
+        self._feed_load_position_x, self._feed_load_position_y = 150.0, 5.0
         self._feed_preload_counts = int(850.0 * 2 / FEED_WHEEL_CIRCUMFERENCE)
         self.motor = Motor()
         self.sources = [sim.world.sources['stock%d' % h] for h in self.filament_ch]

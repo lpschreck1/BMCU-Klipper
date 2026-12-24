@@ -71,17 +71,32 @@ class PrintStats(object):
         self.state = 'standby'
         self.filename = ''
         self.message = ''
+        self.info_total_layer = None
+        self.info_current_layer = None
         self._config = {'print_count': 0}
         self._config_path = '%s/print_stats.json' % sim.tmp
+        sim.gcode.register_command('SET_PRINT_STATS_INFO', self.cmd_info)
+
+    def cmd_info(self, gcmd):
+        total = gcmd.get_int('TOTAL_LAYER', self.info_total_layer)
+        current = gcmd.get_int('CURRENT_LAYER', self.info_current_layer)
+        if total == 0:
+            self.info_total_layer = self.info_current_layer = None
+        elif total != self.info_total_layer:
+            self.info_total_layer, self.info_current_layer = total, 0
+        if self.info_total_layer is not None and current is not None:
+            self.info_current_layer = min(current, self.info_total_layer)
 
     def get_status(self, eventtime=None):
         return {'state': self.state, 'filename': self.filename,
-                'message': self.message, 'info': {'current_layer': None}}
+                'message': self.message, 'info': {'total_layer': self.info_total_layer,
+                                                  'current_layer': self.info_current_layer}}
 
     def note_start(self):
         previous = self.state
         self.state = 'printing'
         if previous != 'paused':
+            self.info_total_layer = self.info_current_layer = None
             self.sim.printer.send_event('print_stats:start')
 
     def note_pause(self, message=None):
@@ -416,7 +431,7 @@ class SnapmakerMacros(object):
         'INNER_APPLY_FLOW_K', 'SM_PRINT_FLOW_CALIBRATE', 'SET_LED',
         'SET_ACTION_CODE_LOG', 'ACTIVATE_EXTRUDER', 'BED_MESH_CLEAR', 'G4',
         'SM_PRINT_START_LINE', 'SM_PRINT_CHECK_SWITCH_EXTRUDER_SKIP',
-        'SET_PRINT_STATS_INFO', 'EXCLUDE_OBJECT_DEFINE', 'SET_FAN_SPEED',
+        'EXCLUDE_OBJECT_DEFINE', 'SET_FAN_SPEED',
         'M221', 'M900', 'SET_GCODE_OFFSET', 'SET_VELOCITY_LIMIT', 'M205', 'M201')
     CLEANING = (
         'INNER_CUTOFF_BASE_DISCARD', 'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD',

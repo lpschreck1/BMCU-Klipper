@@ -454,6 +454,26 @@ class WedgeOnStillGears(Fault):
         source.quality = 'good'
 
 
+class MissedGrabs(Fault):
+    """2026-12-01 and 2026-12-24 on the printer: about half of the first grabs miss a
+    good tip, on every Channel, and the stock feeder needs a second round now and
+    then. The gears miss the next ``count`` grabs; each new one needs the tip backed
+    off and pushed in again."""
+    name = 'missed_grabs'
+
+    def __init__(self, source, count):
+        self.source = source
+        self.count = int(count)
+
+    def apply(self, sim):
+        sim.world.sources[self.source].miss_grabs = self.count
+
+    def clear(self, sim):
+        source = sim.world.sources[self.source]
+        source.miss_grabs = 0
+        source.missed_here = False
+
+
 class BufferSlack(Fault):
     """The channel's buffer is compressed (seen at 82 % after a load on the real
     printer, 2026-11-26): the next ``mm`` the head pulls come out of the buffer and
