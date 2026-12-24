@@ -429,7 +429,7 @@ class SnapmakerMacros(object):
         'SET_PURIFIER_MODE', 'TIMELAPSE_STOP', 'SET_PAUSE_NEXT_LAYER',
         'SET_PAUSE_AT_LAYER', 'M118', 'GET_POSITION', 'SET_IDLE_TIMEOUT',
         'INNER_APPLY_FLOW_K', 'SM_PRINT_FLOW_CALIBRATE', 'SET_LED',
-        'SET_ACTION_CODE_LOG', 'ACTIVATE_EXTRUDER', 'BED_MESH_CLEAR', 'G4',
+        'SET_ACTION_CODE_LOG', 'ACTIVATE_EXTRUDER', 'BED_MESH_CLEAR',
         'SM_PRINT_START_LINE', 'SM_PRINT_CHECK_SWITCH_EXTRUDER_SKIP',
         'EXCLUDE_OBJECT_DEFINE', 'SET_FAN_SPEED',
         'M221', 'M900', 'SET_GCODE_OFFSET', 'SET_VELOCITY_LIMIT', 'M205', 'M201')
@@ -460,6 +460,7 @@ class SnapmakerMacros(object):
             g.register_command(name, lambda gcmd, n=name: self.log.append(n))
         reg = g.register_command
         reg('G28', self.cmd_G28)
+        reg('G4', lambda gcmd: self.spend(gcmd.get_float('P', 0.0) / 1000.0))
         for head in range(4):
             reg('T%d' % head, self.cmd_Tn)
             reg('PARK_EXTRUDER%d' % head, lambda gcmd, h=head: self.park(h))

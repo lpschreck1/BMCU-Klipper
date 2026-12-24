@@ -189,5 +189,35 @@ class LinkFlapTest(unittest.TestCase):
             self.assertNotEqual(self.not_ready(), [])
 
 
+class PurgeCoolsBeforeItIsShakenOffTest(unittest.TestCase):
+    """F33: the purge of an unload was cut and shaken off while soft, with no wait,
+    and built up on the nozzle (real printer, 2026-12-24)."""
+
+    def unload(self):
+        sim = make_sim(self)
+        sim.toolhead.position[2] = 200.0
+        sim.run_gcode('BMCU_LOAD TOOL=5')
+        start = len(sim.gcode.history)
+        sim.run_gcode('BMCU_UNLOAD DEVICE=bmcu0 CHANNEL=1')
+        return sim, [line.split(';')[0].strip() for line in sim.gcode.history[start:]]
+
+    def test_fan_and_wait_come_after_the_retract_and_before_the_cut(self):
+        _sim, lines = self.unload()
+        cut = lines.index('INNER_CUTOFF_BASE_DISCARD')
+        self.assertEqual(lines[cut - 2:cut], ['M106 S255', 'G4 P5000'])
+        self.assertIn('G1 E-37.5 F1500', lines[:cut - 2])       # filament is out
+        self.assertIn('M106 S0', lines[cut:])                   # fan as it was
+
+    def test_no_wait_with_the_filament_still_in_the_nozzle(self):
+        sim, _lines = self.unload()
+        endpoint = [e for e in sim.manager.endpoints.values()
+                    if e.driver == 'snapmaker_u1' and e._head() == 2][0]
+        start = len(sim.gcode.history)
+        endpoint._drop_tip_blob_after_tip_forming()             # the early-park call
+        lines = sim.gcode.history[start:]
+        self.assertIn('INNER_CUTOFF_BASE_DISCARD', lines)
+        self.assertFalse([l for l in lines if l.startswith('G4')], lines)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -3958,8 +3958,14 @@ class SnapmakerU1Endpoint(Endpoint):
                 (head + 1))
         return int(round(speed * 255.0))
 
-    def _drop_tip_blob_after_tip_forming(self):
+    U1_BLOB_COOL_S = 5.0      # as Snapmaker's INNER_FILAMENT_UNLOAD
 
+    def _drop_tip_blob_after_tip_forming(self, filament_clear=False):
+        """Cut and shake the purge off the nozzle. Shaken while soft it smears and
+        stays, and builds up over the swaps, so with the filament already out of the
+        nozzle (``filament_clear``) it first cools with the fan at full speed, as in
+        Snapmaker's own unload. With the filament still in there (early park, tip
+        not formed yet) it is not kept waiting in the heat."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD',
@@ -3971,11 +3977,14 @@ class SnapmakerU1Endpoint(Endpoint):
                 'U1 tip-forming blob release requires printer command(s): %s' %
                 ', '.join(missing))
         previous_pwm = self._u1_part_cooling_fan_pwm()
-        cleanup_pwm = max(previous_pwm, 178)
+        cool_s = float(self.U1_BLOB_COOL_S) if filament_clear else 0.0
+        cleanup_pwm = 255 if cool_s > 0.0 else max(previous_pwm, 178)
         fan_changed = cleanup_pwm != previous_pwm
         if fan_changed:
             self._run('M106 S%d' % cleanup_pwm, wait_moves=False)
         try:
+            if cool_s > 0.0:
+                self._run('G4 P%d' % round(cool_s * 1000.0), wait_moves=False)
             self._run(
                 'INNER_CUTOFF_BASE_DISCARD\n'
                 'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
@@ -3987,8 +3996,8 @@ class SnapmakerU1Endpoint(Endpoint):
                 self._run('M106 S%d' % previous_pwm, wait_moves=False)
         logging.info(
             'BMCU Snapmaker Head %d cut and discard-shook tip blob before '
-            'silicone brush clean; part-cooling PWM %d -> %d -> %d with no dwell',
-            self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm)
+            'silicone brush clean; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
+            self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
 
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
@@ -4085,7 +4094,7 @@ class SnapmakerU1Endpoint(Endpoint):
                     profile, render_values)
                 self._run(combined)
 
-                self._drop_tip_blob_after_tip_forming()
+                self._drop_tip_blob_after_tip_forming(filament_clear=True)
         finally:
 
             if parked_tail_ticket is None:
