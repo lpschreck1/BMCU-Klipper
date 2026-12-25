@@ -283,7 +283,7 @@ Main parameters:
 | `SPOOL_ID` | Spool identifier. |
 | `TOOL` | Logical `T` assigned to the channel. |
 | `TEMP_MIN`, `TEMP_MAX` | Informational material temperature limits. |
-| `UNLOAD_RETRACT_MM` | Retraction length used by channel policy during unload, 10-2000 mm. |
+| `UNLOAD_RETRACT_MM` | Retraction length used by channel policy during unload, 10-2000 mm. Choose it so that the tip parks in a straight part of the tube: a warm tip parked in a bend keeps the curve and can miss the Head's gears at the next load. |
 | `AUTOLOAD_MM` | Service/autoload filament feed length for the channel, 10-2000 mm (needs BMCU firmware 1.0.5). An autoload longer than 1000 mm stops once after the first 1000 mm, waits 30 seconds, then feeds the rest. Keep it shorter than the tube from the BMCU to any splitter or shared path: autoload has no sensor at the join, so a longer value parks the filament in the shared tube, where it blocks the other sources. |
 | `REFILL` | Enable/disable use of the channel as a refill source. |
 | `REFILL_PRIORITY` | Refill priority. |

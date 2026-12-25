@@ -489,6 +489,12 @@ function openDialog(dialog) {
 function closeDialog(dialog) {
   if (!dialog) return;
   if (dialog.id === 'channelDialog') ui.editing = null;
+  // A message shown in the dialog must outlive it ("saved", then close at once).
+  const messages = dialog.querySelector('.dialog-toast-region');
+  if (messages) {
+    $('toastRegion').append(...messages.children);
+    messages.remove();
+  }
   if (typeof dialog.close === 'function' && dialog.open) dialog.close();
   else dialog.removeAttribute('open');
   dialog.classList.remove('dialog-fallback-open');

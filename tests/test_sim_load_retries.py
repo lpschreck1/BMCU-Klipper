@@ -208,7 +208,7 @@ class PurgeCoolsBeforeItIsShakenOffTest(unittest.TestCase):
         self.assertEqual(lines[cut + 1:cut + 3], [
             'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD'])              # the shake comes last
-        self.assertIn('G1 E-37.5 F1500', lines[:cut - 2])       # filament is out
+        self.assertIn('G1 E-30 F1500', lines[:cut - 2])         # filament is out
         self.assertIn('M106 S0', lines[cut:])                   # fan as it was
 
     def test_load_purge_cools_and_the_shake_comes_last(self):
@@ -232,6 +232,30 @@ class PurgeCoolsBeforeItIsShakenOffTest(unittest.TestCase):
         lines = sim.gcode.history[start:]
         self.assertIn('INNER_CUTOFF_BASE_DISCARD', lines)
         self.assertFalse([l for l in lines if l.startswith('G4')], lines)
+
+
+class DefaultTipRecipeTest(unittest.TestCase):
+    """F34: the package default is Snapmaker's recipe for PLA/PETG on a standard
+    nozzle: one second melt, and the last pull ends as far out as before."""
+
+    @staticmethod
+    def moves(script):
+        return [float(line.split()[1][1:]) for line in script.splitlines()
+                if line.startswith('G1 E')]
+
+    def test_rigid_default_is_snapmakers_and_has_no_early_park(self):
+        default = E.u1_tip_profile_defaults()['movements']
+        stock = E.u1_tip_snapmaker_movement_defaults()
+        for key in ('rigid_standard', 'rigid_fine'):
+            self.assertEqual(default[key], stock[key])
+            self.assertNotIn('BMCU_PARK_HEAD', default[key])
+
+    def test_the_tip_ends_70_mm_from_the_nozzle(self):
+        for key, script in E.u1_tip_snapmaker_movement_defaults().items():
+            tip = 0.0                       # 0 = at the nozzle; it cannot go past it
+            for move in self.moves(script):
+                tip = min(0.0, tip + move)
+            self.assertEqual(tip, -70.0, key)
 
 
 if __name__ == '__main__':

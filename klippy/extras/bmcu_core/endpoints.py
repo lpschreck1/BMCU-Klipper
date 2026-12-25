@@ -50,25 +50,36 @@ def u1_tip_gcode_default():
     )
 
 def u1_tip_snapmaker_movement_defaults():
-
+    # Snapmaker's CONTROL_RETRACT_ACTION (firmware of 2026-12) for a standard nozzle.
+    # Rigid: its PLA/PETG/PA/PC branch, which melts the tip a second time before the
+    # last pull. Its other rigid branch (E57 E3 E-27 E-5.5 E-37.5) is for high-flow
+    # nozzles and unlisted materials.
     return {
         'rigid_standard': (
-            'G1 E57 F400\n'
-            'G1 E3 F1500\n'
-            'G1 E-27 F2700\n'
-            'G1 E-5.5 F40\n'
-            'G1 E-37.5 F1500'),
+            'G1 E20 F400\n'
+            'G1 E10 F1500\n'
+            'G1 E-35 F3000\n'
+            'G1 E-5 F50\n'
+            'G1 E25 F1000\n'
+            'G1 E15 F1500\n'
+            'G1 E-35 F3300\n'
+            'G1 E-5 F25\n'
+            'G1 E-30 F1500'),
         'soft_standard': (
             'G1 E5 F600\n'
             'G1 E-27 F2700\n'
             'G1 E-5.5 F40\n'
             'G1 E-37.5 F1500'),
         'rigid_fine': (
-            'G1 E57 F210\n'
-            'G1 E3 F300\n'
-            'G1 E-27 F2700\n'
-            'G1 E-5.5 F40\n'
-            'G1 E-37.5 F1500'),
+            'G1 E20 F210\n'
+            'G1 E10 F300\n'
+            'G1 E-35 F3000\n'
+            'G1 E-5 F50\n'
+            'G1 E25 F1000\n'
+            'G1 E15 F1500\n'
+            'G1 E-35 F3300\n'
+            'G1 E-5 F25\n'
+            'G1 E-30 F1500'),
         'soft_fine': (
             'G1 E5 F60\n'
             'G1 E-27 F2700\n'
@@ -78,23 +89,8 @@ def u1_tip_snapmaker_movement_defaults():
 
 def u1_tip_movement_defaults():
     defaults = u1_tip_snapmaker_movement_defaults()
-    defaults['rigid_standard'] = (
-        'BMCU_TEMP OFFSET=-10\n'
-        'G1 E30 F600\n'
-        'BMCU_PARK_HEAD\n'
-        'G1 E-15 F1800\n'
-        'G1 E-22 F2400\n'
-        'G1 E-6.2 F1200\n'
-        'G1 E-3.2 F720\n'
-        'G1 E20 F600\n'
-        'G1 E-20 F470\n'
-        'G1 E46.4 F1740\n'
-        'G1 E-46.4 F2400\n'
-        'G1 E20 F340\n'
-        'G1 E-20 F210\n'
-        'G1 E-21.1 F2700')
-    defaults['rigid_fine'] = defaults['rigid_standard'].replace(
-        'G1 E30 F600', 'G1 E30 F350', 1)
+    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Not a cure for
+    # missed loads: those came from tips bending while parked (FINDINGS F36).
     defaults['soft_standard'] = defaults['soft_standard'].replace(
         'G1 E5 F600\n', 'G1 E5 F600\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_fine'] = defaults['soft_fine'].replace(
