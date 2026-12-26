@@ -26,6 +26,7 @@ from bmcu_core import device as device_mod
 from bmcu_core import gcode_plan
 from bmcu_core import manager as manager_mod
 from bmcu_core import persistence
+from bmcu_core import protocol as P
 from bmcu_core import transport
 
 from . import klipper as K
@@ -80,6 +81,7 @@ class FakeHelper(object):
         self.ctl_log = []
         self.reactor = bus.sim.reactor
         self.seq = 1
+        self.last_status = None
         firmware.send_packet = self._packet_to_host
         self._keepalive = self.reactor.register_timer(
             self._keepalive_event, self.reactor.monotonic() + 1.0)
@@ -90,6 +92,7 @@ class FakeHelper(object):
         self.bus = bus
         self.reactor = bus.sim.reactor
         self.conns = []
+        self.last_status = None
         self.firmware.send_packet = self._packet_to_host
         self._keepalive = self.reactor.register_timer(
             self._keepalive_event, self.reactor.monotonic() + 1.0)
@@ -159,6 +162,19 @@ class FakeHelper(object):
     def _packet_to_host(self, msg_type, cmd_id, payload):
         if not self.link_online or not self.running:
             return              # the cable is out (or the helper is dead): nothing arrives
+        if (msg_type == P.MSG_STATUS and not cmd_id and
+                self.firmware.op is not None):
+            # like bmcu_transportd in its answers-only mode (after printer-critical
+            # motion): an unasked status is dropped when nothing but distances,
+            # buffer or motor power changed
+            status = P.parse_status(payload)
+            fingerprint = tuple(repr(status.get(key)) for key in (
+                'session_id', 'present', 'motion', 'route_state', 'connected_mask',
+                'encoder_io_mask', 'active_op_id', 'active_op_type',
+                'active_op_state', 'active_op_reason', 'error_flags'))
+            if fingerprint == self.last_status:
+                return
+            self.last_status = fingerprint
         seq = self.seq
         self.seq += 1
         frame = transport.encode_message(transport.OP_PACKET, msg_type, seq, cmd_id,

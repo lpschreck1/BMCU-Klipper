@@ -75,6 +75,7 @@ class Source(object):
         self.stalled = False          # last push hit an obstacle
         self.stall_reason = ''
         self.snag_at = None           # tip cannot pass this p (Snag fault)
+        self.soft_stall = False       # a stall leaves the buffer alone (StuckInTube)
         self.runout_at = None         # spool ends at this p (Runout fault)
         self.present = False          # filament detected at the outlet
         self.assisting = False        # its motor follows the head (see gear_move)

@@ -278,6 +278,20 @@ class Snag(Fault):
         sim.world.sources[self.source].snag_at = None
 
 
+class StuckInTube(Snag):
+    """The tip stops ``after_mm`` into the path but the buffer never fills, so the
+    firmware runs the motor until its own timeout (2026-12-25: a loose tube)."""
+    name = 'stuck_in_tube'
+
+    def apply(self, sim):
+        Snag.apply(self, sim)
+        sim.world.sources[self.source].soft_stall = True
+
+    def clear(self, sim):
+        Snag.clear(self, sim)
+        sim.world.sources[self.source].soft_stall = False
+
+
 class Clog(Fault):
     """Gears grip but nothing reaches the nozzle; the coil change stays small."""
     name = 'clog'

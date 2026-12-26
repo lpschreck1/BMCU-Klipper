@@ -489,7 +489,7 @@ class FakeFirmware(object):
             return
         before = source.encoder_mm
         moved = self.world.push(source, op.speed * dt)
-        if source.stalled:
+        if source.stalled and not source.soft_stall:
             self.buffer_pct[ch] = min(100.0, self.buffer_pct[ch] + STALL_RISE_PCT_S * dt)
         measured = abs(source.encoder_mm - op.start_mm)
         pct = self.buffer_pct[ch]

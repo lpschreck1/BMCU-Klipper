@@ -260,3 +260,76 @@ class DefaultTipRecipeTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class StuckFeedTest(unittest.TestCase):
+    """2026-12-25: filament caught in a loose tube. The buffer never filled, so the
+    feed ran for 90 s before the load failed (F37)."""
+
+    def sim(self, fault):
+        sim = make_sim(self)
+        sim.inject(F.GcodeLine('PRINT_START'), fault)
+        return sim
+
+    def feed(self, sim):
+        """Run to the pause; the seconds the failed feed took and the result."""
+        times = []
+        real = M.BMCUManager._wait_feed_operation
+        def spy(manager, *args, **kwargs):
+            start = manager.reactor.monotonic()
+            result = None
+            try:
+                result = real(manager, *args, **kwargs)
+                return result
+            finally:
+                times.append((manager.reactor.monotonic() - start,
+                              bool(result and result.get('ok'))))
+        with mock.patch.object(M.BMCUManager, '_wait_feed_operation', spy):
+            sim.start()
+            result = sim.run_until_pause()
+        return [t for t, ok in times if not ok], result
+
+    def test_stops_early_says_so_and_resume_finishes(self):
+        sim = self.sim(F.StuckInTube('bmcu0', 58.0))
+        failed, result = self.feed(sim)
+        self.assertEqual(result.state, 'paused')
+        self.assertIn('stuck (no movement for 20 s) after 58.0 mm', result.message)
+        self.assertGreaterEqual(failed[0], 20.0)
+        self.assertLess(failed[0], 26.0)
+        self.assertIsNone(sim.bmcu.firmware['bmcu0'].op)
+        sim.user.clear_fault()
+        self.assertEqual(sim.user.resume(), 'complete')
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_without_the_check_it_runs_into_the_timeout(self):
+        sim = self.sim(F.StuckInTube('bmcu0', 58.0))
+        with mock.patch.object(M.BMCUManager, 'FEED_STUCK_S', 1e9):
+            failed, result = self.feed(sim)
+        self.assertIn('timeout after 58.0 mm', result.message)
+        self.assertGreater(failed[0], 40.0)
+
+    def test_a_creeping_feed_is_not_stuck(self):
+        """1 mm/s, as seen on 2026-11-26: slow, but it moves."""
+        sim = make_sim(self)
+        firmware = sim.bmcu.firmware['bmcu0']
+        real = firmware._step_op
+        def slow(op, dt):
+            if op.type == protocol.OP_FEED_DISTANCE:
+                op.speed = 1.0
+            return real(op, dt)
+        firmware._step_op = slow
+        failed, result = self.feed(sim)
+        self.assertEqual(result.state, 'paused')
+        self.assertIn('timeout after', result.message)
+        self.assertGreater(failed[0], 40.0)
+
+    def test_a_status_that_is_not_new_does_not_count(self):
+        """The status only arrives on request; without one nothing may be judged."""
+        sim = make_sim(self)
+        real = D.BMCUDevice.send
+        def no_status(device, msg_type, *args, **kwargs):
+            if msg_type == protocol.MSG_GET_STATUS and not args and not kwargs:
+                raise RuntimeError('not sent')
+            return real(device, msg_type, *args, **kwargs)
+        with mock.patch.object(D.BMCUDevice, 'send', no_status):
+            self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
