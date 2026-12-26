@@ -630,6 +630,12 @@ class BMCUDevice(object):
         self.last_rx_seq = None
         self.status_reconciled = False
         self.slot_sync_required = True
+        # F6: an unchanged BMCU reports the same status after a reconnect; it
+        # must still reach the manager, which is what makes the device ready.
+        # F32: nor may the progress rate limit drop it, right after a second
+        # link drop: it counts as reported and is never sent again.
+        self._last_manager_status_fingerprint = None
+        self._last_progress_notification_at = 0.0
 
     def _handle_ipc_message(self, eventtime, message):
         op, arg1, arg2, arg3, payload = message

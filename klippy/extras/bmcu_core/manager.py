@@ -21,7 +21,8 @@ from contextlib import contextmanager
 from . import compat, protocol, presets, transport
 from .release import PACKAGE_VERSION
 from .device import BMCUDevice
-from .endpoints import (create_endpoint, normalize_u1_material_name,
+from .endpoints import (EndpointError, SnapmakerU1Endpoint, create_endpoint,
+                        normalize_u1_material_name,
                         u1_tip_profile_defaults,
                         u1_tip_snapmaker_movement_defaults,
                         validate_u1_tip_profile)
@@ -35,8 +36,44 @@ class BMCUError(RuntimeError):
 
 _GCODE_REQUIRED = object()
 PRINT_PLAN_SCHEMA = 1
+RESUME_RFID_WAIT_S = 12.0   # how long a Resume waits for Snapmaker's RFID card read to end
 U1_NATIVE_TOOL_COUNT = 4
 U1_LOGICAL_TOOL_LIMIT = 32
+# How long print start waits for a planner that is still scanning a large file.
+U1_PLANNER_BUSY_LIMIT_S = 600.0
+
+
+_SNAPMAKER_EXTRUDER_ERROR = re.compile(r'extruder\[(\d+)\][^!]*error:\s*move_extrude')
+
+
+_BMCU_LINK_LOST = re.compile(
+    r'DEVICE_OFFLINE|serial port is not ready|sidecar hangup|is offline\b|'
+    r'control plane did not resume|sidecar IPC unavailable|'
+    r'BMCU request timeout type=|runtime configuration could not synchronize',
+    re.IGNORECASE)
+_BMCU_LINK_HINT = (
+    'The BMCU lost its USB connection, or its transport helper stopped. Check '
+    "the BMCU's USB cable and hub; BMCU reconnects by itself within a few "
+    'seconds of the link coming back. Then Resume')
+
+
+def _with_stock_feed_hint(message):
+    """Snapmaker's and the transport's errors don't say what to do; add it."""
+    message = str(message or '')
+    hint = ''
+    match = _SNAPMAKER_EXTRUDER_ERROR.search(message)
+    if match is not None and 'could not grip it' not in message:
+        hint = ('Head %d: the stock feeder pushed the filament to the head but '
+                'the extruder could not grip it. Pull the filament out, cut the '
+                'tip clean at an angle, check the nozzle isn\'t clogged, then '
+                'Resume' % (int(match.group(1)) + 1))
+    elif (_BMCU_LINK_LOST.search(message) and
+          _BMCU_LINK_HINT not in message):
+        hint = _BMCU_LINK_HINT
+    if not hint:
+        return message
+    base = message.rstrip()
+    return '%s%s%s' % (base, ' ' if base.endswith(('.', '!')) else '. ', hint)
 GENERIC_EXTERNAL_TOOL = 0
 GENERIC_BMCU_TOOL_MIN = 1
 GENERIC_LOGICAL_TOOL_LIMIT = 256
@@ -270,6 +307,13 @@ class BMCUManager(object):
         self.print_plan_schema = PRINT_PLAN_SCHEMA
         self.print_job_id = str(session.get('job_id', '') or '')
         self.print_map_active = bool(session.get('active', False))
+        # F11: a plan restored from before this Klipper start. A BMCU_PRINT_BEGIN
+        # can only come from a file run from its top, so it is a new print and
+        # may replace it even though Snapmaker already reports "printing".
+        self._print_session_from_previous_boot = self.print_map_active
+        # Whether the first print after this start ran its file from the top (a new
+        # print) or from the middle (a power-loss resume). None until one starts.
+        self._first_print_from_top = None
         self._u1_map_backup = copy.deepcopy(session.get('u1_map_backup', {})) \
             if isinstance(session.get('u1_map_backup', {}), dict) else {}
         self._u1_used_backup = copy.deepcopy(session.get('u1_used_backup', {})) \
@@ -311,6 +355,9 @@ class BMCUManager(object):
         self._u1_planner_last_scan_ms = 0.0
         self._u1_pending_temperature_profile = None
         self._u1_background_jobs = {}
+        # Set only while a background job checks and releases its own Head: its own
+        # channel locks and job entry are then not counted as BMCU ownership.
+        self._u1_ownership_self_job = None
         self._u1_toolchange_resume_pending = {}
         self.last_error = None
         self.last_diagnostic = None
@@ -377,6 +424,9 @@ class BMCUManager(object):
         self._manual_refill_resume_original = None
         self._manual_refill_resume_wrapped = False
         self._u1_replenish_wrapped = False
+        self._u1_stock_feed_original = None
+        self._u1_stock_feed_wrapped = False
+        self._u1_stock_feed_inner = False
         self._u1_cancel_ui_context = False
         self._u1_cancel_requested = False
         self._critical_g28_original = None
@@ -1034,7 +1084,7 @@ class BMCUManager(object):
                 millimeters = 120.0
             if not math.isfinite(millimeters):
                 millimeters = 120.0
-            values.append(max(10.0, min(1000.0, millimeters)) / 1000.0)
+            values.append(max(10.0, min(2000.0, millimeters)) / 1000.0)
         return values
 
     @staticmethod
@@ -1082,7 +1132,7 @@ class BMCUManager(object):
             value = 120.0
         if not math.isfinite(value):
             value = 120.0
-        return max(10.0, min(1000.0, value))
+        return max(10.0, min(2000.0, value))
 
     @staticmethod
     def _lighting_config(device_state):
@@ -1501,6 +1551,7 @@ class BMCUManager(object):
             'BMCU_SET_OUTPUT': self.cmd_SET_OUTPUT,
             'BMCU_SET_ROUTE': self.cmd_SET_OUTPUT,
             'BMCU_SNAP_FEEDER': self.cmd_SNAP_FEEDER,
+            'BMCU_SET_PRELOAD': self.cmd_SET_PRELOAD,
             'BMCU_MAP_TOOL': self.cmd_MAP_TOOL,
             'BMCU_SET_TOOL': self.cmd_SET_TOOL,
             'BMCU_LOAD': self.cmd_LOAD,
@@ -1618,6 +1669,16 @@ class BMCUManager(object):
             raise gcmd.error('printer RESUME handler is unavailable')
         pending = getattr(self.refill, 'manual_pending', None)
         if not isinstance(pending, dict):
+            # Only for a paused print: the printer refuses any other RESUME, and by
+            # then this would already have touched the running print.
+            head = None
+            if self._print_state() in ('paused', 'pause'):
+                self._prepare_u1_resume_projection()
+                head = self._u1_paused_head()
+            if head is not None:
+                # Snapmaker's RESUME refuses an empty Head ("eN filament runout")
+                # before its own auto-feed runs: load the BMCU source first.
+                self._u1_resume_load_bmcu_source(head, gcmd)
             return original(gcmd)
         try:
             self.refill.resume_manual_refill(gcmd=gcmd)
@@ -1631,6 +1692,84 @@ class BMCUManager(object):
             raise gcmd.error(
                 'BMCU manual refill is not ready: %s' % str(exc))
         return original(gcmd)
+
+    def _u1_resume_route(self, endpoint):
+        """The BMCU route a paused Head should hold when the print resumes: the one
+        loaded there, else the tool change that was in progress for it, else the
+        Head's next planned BMCU tool. None when the Head's next source is not BMCU."""
+        loaded = self._loaded_devices_for_endpoint(endpoint.name)
+        if loaded:
+            return loaded[0]
+        tools = []
+        pending = getattr(self, '_u1_toolchange_resume_pending', None)
+        if (isinstance(pending, dict) and pending.get('kind') == 'before_on_use' and
+                pending.get('endpoint') == endpoint.name):
+            # The load that failed on this Head. 2026-11-27: a print-start load
+            # (the Head's only tool, so no tool change in the plan) failed, and
+            # without this the Head got no filament info and Resume was refused
+            # ("e2 not edit filament").
+            tools.append(pending.get('tool', -1))
+        cursor = getattr(self, '_u1_toolchange_cursor', -1)
+        plan = getattr(self, '_u1_toolchange_plan', []) or []
+        if isinstance(cursor, int) and 0 <= cursor < len(plan):
+            # The change in progress, then the ones after it: a failed
+            # background prestage is for a later change on this Head (F9).
+            tools.extend(item.get('tool', -1) for item in plan[cursor:])
+        route = self._first_u1_route_for_endpoint(endpoint.name)
+        if route is not None:
+            tools.append(route.get('tool', -1))
+        for tool in tools:
+            try:
+                route = self._u1_logical_route(int(tool))
+            except (TypeError, ValueError):
+                continue
+            if (route is None or route.get('endpoint') is None or
+                    route['endpoint'].name != endpoint.name):
+                continue
+            if route.get('kind') != 'bmcu':
+                # The Head's next source is its stock feeder (a hybrid Head):
+                # leave the resume to it.
+                return None
+            device, channel, _target = self._resolve_tool(int(tool))
+            return device, channel
+        return None
+
+    def _prepare_u1_resume_projection(self):
+        """Before Snapmaker's RESUME runs its checks: give the paused Head the filament
+        info of the BMCU source it will hold. A failed BMCU load clears that info, and
+        Snapmaker then refuses every resume of that Head ("filament runout" /
+        "not edit filament") before BMCU gets a chance to load it again. Left alone
+        when the BMCU source itself has run out, so a real runout still stops."""
+        if not self.print_map_active or not self._snapmaker_platform():
+            return False
+        try:
+            macro = self.printer.lookup_object('gcode_macro INNER_RESUME', None)
+            head = int((getattr(macro, 'variables', {}) or {}).get('last_extruder_index', -1))
+            endpoint = self._u1_endpoint_for_head(head)
+            if endpoint is None or not self._assigned_routes_for_endpoint(endpoint.name):
+                return False
+            if hasattr(endpoint, 'limit_resume_retract'):
+                endpoint.limit_resume_retract()
+            route = self._u1_resume_route(endpoint)
+            if route is None:
+                return False
+            device, channel = route
+            present = (getattr(device, 'status', {}) or {}).get('present') or []
+            if not (channel < len(present) and present[channel]):
+                logging.info('BMCU resume: %s Channel %d has no filament; leaving Head %d '
+                             'to the runout handling', device.name, channel + 1, head + 1)
+                return False
+            # Snapmaker reads the RFID card for about 8 s after filament goes back into the
+            # Head (2026-12-01: a Resume 8 s after the re-insert gave up at 3 s and was
+            # refused with 'not edit filament'), so wait that long on a Resume.
+            endpoint.sync_active_filament(self._channel_metadata(device, channel),
+                                          quiesce_timeout=RESUME_RFID_WAIT_S)
+            logging.info('BMCU resume: Head %d filament info set from %s Channel %d so '
+                         'the printer can resume it', head + 1, device.name, channel + 1)
+            return True
+        except Exception:
+            logging.exception('BMCU could not prepare the paused Head for resume')
+            return False
 
     def _handle_u1_cancel_ui_context(self, *args):
 
@@ -1684,6 +1823,248 @@ class BMCUManager(object):
             self._cmd_u1_replenish_wrapper)
         self._u1_replenish_wrapped = True
         return True
+
+    def _install_u1_stock_feed_wrapper(self):
+        """Wrap Snapmaker's print-start SM_PRINT_AUTO_FEED so a print without a BMCU
+        plan (sliced with Snapmaker's own profile) can use a head's stock feeder even
+        when BMCU filament was left in that head."""
+        if self._u1_stock_feed_wrapped:
+            return True
+        handlers = getattr(self.gcode, 'ready_gcode_handlers', None)
+        original = (handlers.get('SM_PRINT_AUTO_FEED')
+                    if isinstance(handlers, dict) else None)
+        if original is None:
+            logging.info('BMCU: SM_PRINT_AUTO_FEED not found; stock-print unload hook not installed')
+            return False
+        removed = self.gcode.register_command('SM_PRINT_AUTO_FEED', None)
+        if removed is None:
+            self._record_error(
+                'U1_STOCK_FEED_HOOK_UNAVAILABLE',
+                details='stock SM_PRINT_AUTO_FEED could not be detached safely')
+            return False
+        self._u1_stock_feed_original = removed
+        self.gcode.register_command('SM_PRINT_AUTO_FEED', self._cmd_u1_stock_feed_wrapper)
+        self._u1_stock_feed_wrapped = True
+        return True
+
+    def _cmd_u1_stock_feed_wrapper(self, gcmd):
+        original = self._u1_stock_feed_original
+        if original is None:
+            raise gcmd.error('stock SM_PRINT_AUTO_FEED handler is unavailable')
+        self._drop_stale_u1_plan_for_stock_print()
+        if self._u1_resume_feed_runs_pending_recovery(gcmd):
+            return None
+        if self._u1_resume_feed_loads_bmcu_source(gcmd):
+            return None
+        endpoint = self._u1_stock_print_endpoint(gcmd)
+        if endpoint is not None:
+            try:
+                self._prepare_u1_head_for_stock_print(endpoint, gcmd)
+                endpoint.prepare_native_stock_load(printing=True)
+            except Exception as exc:
+                self._record_error(
+                    'U1_STOCK_PRINT_PREPARE_FAILED', endpoint=endpoint.name,
+                    phase='AUTO_FEED', details=str(exc))
+                raise self._command_pause_error(gcmd, exc)
+        self._u1_stock_feed_inner = True
+        try:
+            return original(gcmd)
+        finally:
+            self._u1_stock_feed_inner = False
+
+    def _drop_stale_u1_plan_for_stock_print(self):
+        """The BMCU plan of a print cut off by a Klipper restart or a power loss is
+        kept for a power-loss resume. A new print sliced without BMCU never replaces
+        it (no BMCU_PRINT_BEGIN), so its stock load was taken for part of the old
+        plan and BMCU filament stayed in the Head. A file run from its top that
+        reaches SM_PRINT_AUTO_FEED with the old plan still active is such a print."""
+        if (self._u1_stock_feed_inner or not self.print_map_active or
+                not getattr(self, '_print_session_from_previous_boot', False) or
+                getattr(self, '_first_print_from_top', None) is not True):
+            return False
+        logging.info('BMCU dropping the print plan from before the restart (job %s): '
+                     'a print without a BMCU plan has started',
+                     self.print_job_id or 'unknown')
+        # Snapmaker's live tool maps already belong to the new print: keep them.
+        previous = self.print_stock_reset_observed
+        self.print_stock_reset_observed = True
+        self._clear_print_session('a new print without a BMCU plan',
+                                  preserve_loaded=True)
+        if self.print_map_active:
+            self.print_stock_reset_observed = previous
+            return False
+        self._print_session_from_previous_boot = False
+        return True
+
+    def _u1_resume_feed_runs_pending_recovery(self, gcmd):
+        """Resuming a print whose BMCU load failed at print start: Snapmaker's resume
+        reloads the paused Head with SM_PRINT_AUTO_FEED, not with the tool change the
+        recovery was armed for. Run the recovery here, so it can't be left pending to
+        block a later tool change."""
+        pending = getattr(self, '_u1_toolchange_resume_pending', None)
+        if (self._u1_stock_feed_inner or not self.print_map_active or
+                not isinstance(pending, dict) or not pending):
+            return False
+        try:
+            head = int(gcmd.get_int('EXTRUDER', -1))
+        except Exception:
+            return False
+        endpoint = self._u1_endpoint_for_head(head)
+        if endpoint is None or endpoint.name != pending.get('endpoint'):
+            return False
+        try:
+            return bool(self._run_pending_u1_recovery(gcmd))
+        except Exception as exc:
+            self._record_error('U1_RESUME_RECOVERY_FAILED', endpoint=endpoint.name,
+                               phase='RESUME', details=str(exc))
+            raise self._command_pause_error(gcmd, exc)
+
+    def _u1_paused_head(self):
+        if not self.print_map_active or not self._snapmaker_platform():
+            return None
+        macro = self.printer.lookup_object('gcode_macro INNER_RESUME', None)
+        try:
+            head = int((getattr(macro, 'variables', {}) or {}).get(
+                'last_extruder_index', -1))
+        except (TypeError, ValueError):
+            return None
+        return head if head >= 0 else None
+
+    def _u1_resume_feed_loads_bmcu_source(self, gcmd):
+        try:
+            head = int(gcmd.get_int('EXTRUDER', -1))
+        except Exception:
+            return False
+        return self._u1_resume_load_bmcu_source(head, gcmd)
+
+    def _u1_resume_load_bmcu_source(self, head, gcmd):
+        """F9: Snapmaker's resume reloads the paused Head with SM_PRINT_AUTO_FEED
+        and then checks its filament sensor. When the Head is empty because a
+        BMCU load failed (a background prestage, after the old filament was
+        already unloaded), the stock feeder has nothing to load, so the check
+        fails and every Resume is refused. Load the Head's next BMCU source
+        here instead; the re-run tool change then finds it loaded."""
+        if (self._u1_stock_feed_inner or not self.print_map_active or
+                self._print_state() not in ('printing', 'paused', 'pause')):
+            return False
+        endpoint = self._u1_endpoint_for_head(head)
+        if (endpoint is None or
+                not self._assigned_routes_for_endpoint(endpoint.name)):
+            return False
+        pending = self._u1_toolchange_resume_pending
+        if (isinstance(pending, dict) and pending.get('kind') == 'before_on_use' and
+                pending.get('endpoint') == endpoint.name and
+                endpoint.entry_sensor_snapshot().get('physical_detected')):
+            # The failed load's own recovery runs in the resume (T/SM_PRINT_AUTO_FEED)
+            # and pushes the filament into the gears; identifying it by extruding
+            # cannot work while its tip is short of the gears.
+            return False
+        try:
+            # A failed load can leave its route UNCERTAIN; settle it first.
+            self._settle_u1_routes_after_reconnect(endpoint, gcmd)
+        except Exception as exc:
+            self._record_error('U1_RESUME_LOAD_FAILED', endpoint=endpoint.name,
+                               phase='RESUME', details=str(exc))
+            raise self._command_pause_error(gcmd, exc)
+        if self._loaded_devices_for_endpoint(endpoint.name):
+            return False
+        if any(item['raw_state'] != protocol.ROUTE_EMPTY or item['inflight']
+               for item in self._u1_endpoint_ownership_evidence(endpoint.name)):
+            return False
+        try:
+            native = endpoint.native_path_status()
+        except Exception:
+            native = {}
+        if native.get('busy'):
+            # The stock feeder holds this Head's path (its own load failed):
+            # the resume is the stock feeder's to retry.
+            return False
+        route = self._u1_resume_route(endpoint)
+        if route is None:
+            return False
+        device, channel = route
+        present = (getattr(device, 'status', {}) or {}).get('present') or []
+        if not (channel < len(present) and present[channel]):
+            return False
+        tool = self._virtual_tool_for_source(device, channel)
+        if tool is None or int(tool) < 0:
+            return False
+        logging.info('BMCU resume: Head %d is empty; loading T%d from %s Channel %d '
+                     'before the printer checks its sensor', head + 1, int(tool),
+                     device.name, channel + 1)
+        previous_profile = getattr(self, '_u1_pending_temperature_profile', None)
+        try:
+            self._prepare_native_path_for_bmcu(endpoint, device, channel)
+            self._u1_pending_temperature_profile = self._u1_temperature_profile(
+                None, tool=int(tool))
+            self.load_tool(int(tool), gcmd)
+        except Exception as exc:
+            self._record_error('U1_RESUME_LOAD_FAILED', endpoint=endpoint.name,
+                               phase='RESUME', details=str(exc))
+            raise self._command_pause_error(gcmd, exc)
+        finally:
+            self._u1_pending_temperature_profile = previous_profile
+        return True
+
+    def _u1_stock_print_endpoint(self, gcmd):
+        """The Head this SM_PRINT_AUTO_FEED loads, when it needs BMCU's attention: a
+        print with no BMCU plan that uses a Head with BMCU Channels. None otherwise
+        (BMCU's own calls, BMCU-plan prints, unused or BMCU-free Heads)."""
+        if (self._u1_stock_feed_inner or self.print_map_active or
+                self.controller_mode != 'standalone'):
+            return None
+        try:
+            head = int(gcmd.get_int('EXTRUDER', -1))
+        except Exception:
+            return None
+        if head < 0 or head > 3:
+            return None
+        _task, task_config = self._u1_task_config()
+        used = (task_config or {}).get('extruders_used', [])
+        if not (isinstance(used, list) and len(used) > head and used[head]):
+            return None
+        endpoint = self._u1_endpoint_for_head(head)
+        if endpoint is None or not self._assigned_routes_for_endpoint(endpoint.name):
+            return None
+        return endpoint
+
+    def _prepare_u1_head_for_stock_print(self, endpoint, gcmd):
+        """Clear BMCU filament from a Head a stock print uses and hand the Head
+        back to its stock feeder, so Snapmaker's own load can run."""
+        head = int(endpoint.get('head_index', -1)) + 1
+        loaded = self._loaded_devices_for_endpoint(endpoint.name)
+        if len(loaded) > 1:
+            raise BMCUError('multiple BMCU routes are loaded into Head %d' % head)
+        if loaded:
+            device, channel = loaded[0]
+            channel = int(channel)
+            if self._snapmaker_ungripped_tail(device, channel, endpoint):
+                raise BMCUError(
+                    'Head %d has a detached BMCU filament tail; unload it in the BMCU '
+                    'panel before a stock print' % head)
+            gcmd.respond_info(
+                'BMCU: this print uses Head %d\'s stock feeder; unloading %s Channel %d '
+                'from Head %d first' % (head, device.name, channel + 1, head))
+            self._lock(device, endpoint, 'STOCK PRINT UNLOAD', channel=channel)
+            try:
+                self._validate_endpoint_for_operation(endpoint)
+                self._unload_locked(
+                    device, endpoint, channel, release_endpoint=False,
+                    reconcile_requires_park=False,
+                    temperature_profile=self._u1_active_temperature_profile())
+            finally:
+                self._unlock(device, endpoint)
+        owner = self._u1_owner_status(endpoint)
+        if owner.get('owner') not in ('native', 'native_busy'):
+            if not self._release_u1_persistent_hold_if_safe(
+                    endpoint, 'stock print uses Head %d' % head,
+                    close_generation=True, allow_stock_path=True):
+                raise BMCUError(
+                    "Head %d couldn't be handed back to its stock feeder (the BMCU-Klipper "
+                    'log says why); unload it in the BMCU panel and start again' % head)
+        if loaded:
+            gcmd.respond_info(
+                'BMCU: Head %d is back on its stock feeder for this print' % head)
 
     def _cmd_u1_replenish_wrapper(self, gcmd):
         original = self._u1_replenish_original
@@ -1856,6 +2237,295 @@ class BMCUManager(object):
             self._critical_motion_pending or
             self._critical_motion_active or
             self._critical_motion_depth)
+
+    U1_COIL_ASSIST_MM = 25.0          # Head turn while the raised pressure holds
+    U1_COIL_ASSIST_PRESSURE_PCT = 95.0  # firmware maximum (default target 82)
+    # No wait for the pressure to build before the gears turn: a tip pressed into
+    # gears that stand still is the stall this retry exists for (2026-12-01).
+    U1_COIL_ASSIST_SETTLE_S = 0.0
+    U1_COIL_ASSIST_HEAD_MM = 25.0     # Head extruder turns meanwhile, to grip
+    U1_COIL_ASSIST_HEAD_SPEED = 180.0  # mm/min
+
+    def _u1_push_into_turning_gears(self, device, channel, endpoint):
+        """Press the tip harder into the gears while they turn.
+
+        The firmware never pushes past its load pressure target: a send-out
+        (FEED_DISTANCE) switches to the same pressure hold once the buffer reaches
+        about 80 %, so on 2026-11-27 the old assist fed -1.2 mm and timed out. The
+        target itself (CONFIG_LOAD_PRESSURE_PCT, 75..95, default 82) can be raised
+        in RAM. So: raise it to U1_COIL_ASSIST_PRESSURE_PCT and start the hold
+        (BEFORE_ON_USE) as the Head extruder starts turning slowly, then restore
+        it. BMCU sends nothing
+        while the Head moves (printer-critical motion); the firmware holds the
+        higher pressure on its own. Returns the mm BMCU fed."""
+        key = protocol.CONFIG_LOAD_PRESSURE_PCT
+        previous = float(device.motion_config.get(key, 82.0) or 82.0)
+        raised = False
+        device.refresh()
+        before = float(device.status['meters'][channel])
+        try:
+            if (self._load_pressure_runtime_supported(device) and
+                    previous < self.U1_COIL_ASSIST_PRESSURE_PCT):
+                device.config_set(key, float(self.U1_COIL_ASSIST_PRESSURE_PCT))
+                raised = True
+            device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
+            if self.U1_COIL_ASSIST_SETTLE_S > 0.0:
+                self.reactor.pause(self.reactor.monotonic() +
+                                   self.U1_COIL_ASSIST_SETTLE_S)
+            device.refresh()
+            logging.info(
+                'BMCU %s Channel %d load pressure %s%% (was %.0f%%), buffer %s%%; '
+                'turning the %s extruder %.0f mm',
+                device.name, channel + 1,
+                ('%.0f' % self.U1_COIL_ASSIST_PRESSURE_PCT) if raised else
+                'unchanged at %.0f' % previous, previous,
+                device.status['buffer_pct'][channel], endpoint.name,
+                self.U1_COIL_ASSIST_HEAD_MM)
+            endpoint.extrude(self.U1_COIL_ASSIST_HEAD_MM,
+                             self.U1_COIL_ASSIST_HEAD_SPEED)
+        finally:
+            if raised:
+                try:
+                    device.config_set(key, previous)
+                except Exception:
+                    logging.exception('BMCU %s could not restore load pressure '
+                                      '%.0f%%', device.name, previous)
+        device.refresh()
+        return (float(device.status['meters'][channel]) - before) * 1000.0
+
+    def _u1_drive_to_coil(self, device, channel, endpoint, material, baseline,
+                          threshold, remaining_mm=None):
+        """Push into the gears, then the normal BEFORE_ON_USE run to the coil with
+        the pressure hold, then the coil check.
+
+        The coil is compared with a baseline read here, just before the push, at
+        the temperature the check runs at. A baseline from before a pause is no
+        good: on 2026-11-26 the coil drifted by 1078 and 2318 over two pauses with
+        no filament moving, a Resume took that for a load, and the print went on
+        with nothing in the Head (air printing). ``baseline`` is ignored."""
+        del baseline
+        fresh = endpoint.capture_signal()
+        if fresh is None:
+            raise EndpointError(
+                'U1_TOOLHEAD_RECOVERY_EVIDENCE_MISSING: %s coil could not be read '
+                'before the push' % endpoint.name)
+        baseline = float(fresh)
+        device.refresh()
+        before_push_m = float(device.status['meters'][channel])
+        pushed = self._u1_push_into_turning_gears(device, channel, endpoint)
+        device.set_motion(channel, protocol.MOTION_BEFORE_ON_USE)
+        remaining = float(remaining_mm or 34.0)
+        endpoint.extrude(max(5.0, min(remaining, 70.0)), 360.0)
+        device.refresh()
+        # The gears pulled filament through if the BMCU encoder followed the Head
+        # (after the push, so the slow turn and the run). Filament the user already
+        # fed to the nozzle by hand reads high in the fresh baseline too, so the
+        # coil alone cannot tell; the encoder can. The slow turn counts too: a
+        # buffer the push left compressed gives up its slack first.
+        followed = (float(device.status['meters'][channel]) -
+                    pushed / 1000.0 - before_push_m) * 1000.0
+        try:
+            evidence = endpoint.verify_loaded_after_pause(
+                material, baseline=baseline, threshold=threshold)
+        except EndpointError as exc:
+            if followed < self.U1_DRIVE_FOLLOW_MIN_MM:
+                raise EndpointError(
+                    '%s; and %s Channel %d moved only %.1f mm while the Head '
+                    'turned' % (exc, device.name, channel + 1, followed))
+            logging.info(
+                'BMCU %s Channel %d followed the Head %.1f mm: loaded, though the '
+                'coil was already high (filament fed by hand)',
+                device.name, channel + 1, followed)
+            evidence = {'coil_confirmed': False}
+        evidence = dict(evidence or {})
+        evidence['assist_push_mm'] = pushed
+        evidence['followed_mm'] = followed
+        return evidence
+
+    U1_RECOVERY_RELOAD_EMPTY = True
+    U1_DRIVE_FOLLOW_MIN_MM = 15.0     # encoder motion that proves the gears pull it
+
+    # The stock feeder turns the gears for up to 20 rounds before it gives up; one
+    # missed grab used to pause a BMCU load.
+    U1_LOAD_PUSH_TRIES = 5
+    U1_LOAD_BACK_OFF_MM = 12.0        # short of the Head sensor, so it stays covered
+    U1_LOAD_BACK_OFF_SPEED_MMS = 25.0  # slow enough to stop on the distance
+    U1_LOAD_BACK_OFF_TIMEOUT_S = 2.0
+
+    def _u1_back_off_gears(self, device, channel, endpoint):
+        """Pull the tip a little way off the gears, so that the next push meets them
+        afresh. The firmware's own pull-back runs the whole unload length, so BMCU
+        slows it down and stops it. Returns the mm pulled."""
+        key = protocol.CONFIG_PULL_SPEED_MMS
+        previous = float(device.motion_config.get(key, 80.0) or 80.0)
+        device.set_motion(channel, protocol.MOTION_IDLE)
+        device.refresh()
+        start = float(device.status['meters'][channel])
+        pulled = 0.0
+        slowed = False
+        try:
+            if previous > self.U1_LOAD_BACK_OFF_SPEED_MMS:
+                device.config_set(key, float(self.U1_LOAD_BACK_OFF_SPEED_MMS))
+                slowed = True
+            deadline = (self.reactor.monotonic() +
+                        self.U1_LOAD_BACK_OFF_TIMEOUT_S)
+            device.set_motion(channel, protocol.MOTION_PULL_BACK)
+            while self.reactor.monotonic() < deadline:
+                self.reactor.pause(self.reactor.monotonic() + 0.020)
+                device.refresh()
+                pulled = (start - float(device.status['meters'][channel])) * 1000.0
+                if (pulled >= self.U1_LOAD_BACK_OFF_MM or
+                        endpoint.entry_sensor_snapshot().get(
+                            'physical_detected') is False):
+                    break
+        finally:
+            try:
+                device.set_motion(channel, protocol.MOTION_IDLE)
+            finally:
+                if slowed:
+                    try:
+                        device.config_set(key, previous)
+                    except Exception:
+                        logging.exception('BMCU %s could not restore pull speed '
+                                          '%.0f mm/s', device.name, previous)
+        return pulled
+
+    def _u1_drive_to_coil_with_retries(self, device, channel, endpoint, material,
+                                       baseline, threshold, remaining_mm=None):
+        """_u1_drive_to_coil, again after a short back-off each time the gears miss
+        the tip. Any other error stands at once."""
+        tries = max(1, int(self.U1_LOAD_PUSH_TRIES))
+        pulled = 0.0
+        for attempt in range(1, tries + 1):
+            try:
+                evidence = self._u1_drive_to_coil(
+                    device, channel, endpoint, material, baseline, threshold,
+                    # the back-off has to be made up, or the nozzle starts dry
+                    float(remaining_mm or 34.0) + max(0.0, pulled))
+                evidence['push_tries'] = attempt
+                return evidence
+            except EndpointError as exc:
+                if 'U1_TOOLHEAD_NOT_LOADED' not in str(exc) or attempt >= tries:
+                    raise
+                pulled = self._u1_back_off_gears(device, channel, endpoint)
+                logging.info(
+                    'BMCU %s Channel %d push %d of %d missed the %s gears (%s); '
+                    'backed off %.1f mm, trying again',
+                    device.name, channel + 1, attempt, tries, endpoint.name, exc,
+                    pulled)
+
+    def _u1_recovery_feed_again(self, device, channel, endpoint, material, pending,
+                                temperature_profile=None):
+        """On Resume after a failed BEFORE_ON_USE: the filament is not in the gears
+        (trimmed, pulled back, or never got there). Heat and move to the discard
+        position, bring it to the Head sensor if it is behind it, then push it into
+        the turning gears and run it to the coil, as a load would."""
+        self._endpoint_temperature_call(
+            endpoint, 'prepare_load', material, temperature_profile)
+        snapshot = endpoint.entry_sensor_snapshot()
+        if not snapshot.get('physical_detected'):
+            endpoint.prepare_feed_position(material, temperature_profile)
+            maximum_mm = float(endpoint.get('max_route_mm', self.max_route_mm) or
+                               self.max_route_mm)
+            contact_pct = self._device_loading_handoff_pct(device, endpoint)
+            timeout_s = self._effective_feed_timeout(
+                device, maximum_mm, float(endpoint.get(
+                    'contact_timeout', self.contact_timeout) or
+                    self.contact_timeout))
+            logging.info('BMCU recovery: feeding %s Channel %d to the %s sensor',
+                         device.name, channel + 1, endpoint.name)
+            device.set_motion(channel, protocol.MOTION_IDLE)
+            op_id, policy = self._start_endpoint_arrival_operation(
+                device, channel, endpoint, maximum_mm, contact_pct, timeout_s)
+            if policy.get('sensor_authoritative'):
+                arrival = self._wait_sensor_arrival(
+                    device, channel, endpoint, op_id, policy, maximum_mm,
+                    poll_interval=0.050)
+            else:
+                arrival = self._wait_feed_operation(
+                    device, op_id, timeout_s + 2.0, endpoint, 'entry_sensor')
+            self._resolve_endpoint_arrival_result(
+                device, channel, endpoint, arrival, policy, timeout_s,
+                allow_partial=False)
+        self._endpoint_temperature_call(
+            endpoint, 'prepare_load_position', material, temperature_profile)
+        self._endpoint_temperature_call(
+            endpoint, 'ensure_bite_ready', material, temperature_profile)
+        logging.info('BMCU recovery: pushing %s Channel %d into the turning %s gears',
+                     device.name, channel + 1, endpoint.name)
+        return self._u1_drive_to_coil_with_retries(
+            device, channel, endpoint, material,
+            pending.get('coil_baseline'), pending.get('coil_threshold'),
+            70.0 - self.U1_COIL_ASSIST_HEAD_MM)
+
+    def _u1_coil_assist_push(self, device, channel, endpoint, material, exc):
+        """Automatic retries when the BEFORE_ON_USE coil check sees nothing.
+
+        2026-11-26 on the printer: bmcu0 Channel 2 stopped just short of Head 3's
+        gears three times. The firmware's pressure hold squeezed the buffer to its
+        target (81 of 82 %) and stopped pushing; the filament didn't move until the
+        user pushed by hand. BMCU now pushes past that target into the turning gears
+        (_u1_drive_to_coil), up to U1_LOAD_PUSH_TRIES times, backing off a little in
+        between. If they all fail, the original error stands and the print pauses as
+        before."""
+        if (getattr(endpoint, 'driver', '') != 'snapmaker_u1' or
+                'U1_TOOLHEAD_NOT_LOADED' not in str(exc)):
+            raise exc
+        config = getattr(endpoint, 'config', {}) or {}
+        baseline = config.get('_u1_last_coil_baseline')
+        threshold = config.get('_u1_last_coil_threshold')
+        if baseline is None or threshold is None:
+            raise exc
+        logging.info(
+            'BMCU %s Channel %d did not reach the %s gears; raising the load '
+            'pressure to %.0f%% while the Head turns, then checking again',
+            device.name, channel + 1, endpoint.name,
+            self.U1_COIL_ASSIST_PRESSURE_PCT)
+        try:
+            evidence = self._u1_drive_to_coil_with_retries(
+                device, channel, endpoint, material, baseline, threshold,
+                config.get('_u1_last_nozzle_search_mm'))
+        except Exception as assist_exc:
+            logging.info('BMCU %s Channel %d assist push did not load it: %s',
+                         device.name, channel + 1, assist_exc)
+            try:
+                device.set_motion(channel, protocol.MOTION_IDLE)
+            except Exception:
+                pass
+            raise EndpointError(
+                '%s BMCU also raised its load pressure to %.0f%% and turned the '
+                'gears up to %d times, without success: check the tip of %s Channel '
+                '%d (trim it if bent) and that the nozzle is clear, then Resume, and '
+                'BMCU will feed it again' % (
+                    str(exc), self.U1_COIL_ASSIST_PRESSURE_PCT,
+                    self.U1_LOAD_PUSH_TRIES, device.name, channel + 1))
+        logging.info(
+            'BMCU %s Channel %d loaded after assist push %d (%.1f mm)',
+            device.name, channel + 1, evidence.get('push_tries', 1),
+            evidence.get('assist_push_mm', 0.0))
+        return evidence
+
+    def _wait_critical_motion_released(self, timeout=None):
+        """Wait out the release delay after homing or probing has ended.
+
+        Snapmaker's resume runs G28 X Y (with its probing) and then the tool select
+        and SM_PRINT_AUTO_FEED at once, inside the critical_motion_release_delay
+        window. Work that refuses to run during printer motion would then fail on
+        every Resume (2026-11-26). Only that lingering window is waited out: if motion
+        is really in progress (depth > 0) this returns at once."""
+        active = lambda: bool(getattr(self, '_critical_motion_active', False) or
+                              getattr(self, '_critical_motion_pending', False))
+        depth = lambda: int(getattr(self, '_critical_motion_depth', 0) or 0)
+        if not active() or depth():
+            return not (active() or depth())
+        if timeout is None:
+            timeout = float(getattr(self, 'critical_motion_release_delay', 0.5)) + 2.0
+        deadline = self.reactor.monotonic() + max(0.0, float(timeout))
+        while (active() and not depth() and
+               not getattr(self, '_klippy_disconnecting', False) and
+               self.reactor.monotonic() < deadline):
+            self.reactor.pause(self.reactor.monotonic() + 0.050)
+        return not (active() or depth())
 
     def _wait_background_control_plane(self, cancel_check=None,
                                        poll_interval=0.050):
@@ -2051,6 +2721,21 @@ class BMCUManager(object):
             return True
         return self._printer_background_busy(eventtime)
 
+    # Deferred work that only re-syncs a reconnected BMCU's state. It is safe
+    # while a print is paused, and Resume depends on it after a replug (F5).
+    _PAUSED_SAFE_DEFERRED_PREFIXES = (
+        'device-status-reconcile:', 'runtime-sync:', 'slot-sync:')
+
+    def _paused_safe_deferred_index(self, eventtime=None):
+        if self._print_state() not in ('paused', 'pause'):
+            return None
+        if self._printer_background_busy(eventtime):
+            return None
+        for index, (key, _callback) in enumerate(self._deferred_tasks):
+            if key and key.startswith(self._PAUSED_SAFE_DEFERRED_PREFIXES):
+                return index
+        return None
+
     def _printer_transport_safe(self, eventtime=None):
         if self._critical_motion_active or self._klippy_disconnecting:
             return False
@@ -2108,6 +2793,8 @@ class BMCUManager(object):
         if is_u1:
             self._install_u1_cancel_wrapper()
             self._install_u1_replenish_wrapper()
+            self._install_u1_stock_feed_wrapper()
+            self._apply_u1_preload_lengths()
         if self._manual_refill_resume_needed():
             self._install_manual_refill_resume_wrapper()
         self._promote_critical_motion_handler()
@@ -2292,9 +2979,17 @@ class BMCUManager(object):
         if not self._deferred_tasks:
             return self.reactor.NEVER
         if self._printer_deferred_busy(eventtime):
-            self._background_busy_deferrals += 1
-            return self.reactor.monotonic() + self._background_retry_interval
-        key, callback = self._deferred_tasks.popleft()
+            index = self._paused_safe_deferred_index(eventtime)
+            if index is None:
+                self._background_busy_deferrals += 1
+                return self.reactor.monotonic() + self._background_retry_interval
+            # F5: reconnect bookkeeping runs while paused, or Resume after a
+            # replug is refused forever. Nothing here moves filament; the
+            # other queued tasks keep their order and stay held.
+            key, callback = self._deferred_tasks[index]
+            del self._deferred_tasks[index]
+        else:
+            key, callback = self._deferred_tasks.popleft()
         if key:
             self._deferred_task_keys.discard(key)
         started = self.reactor.monotonic()
@@ -2391,6 +3086,9 @@ class BMCUManager(object):
 
     def _handle_print_started(self, *args):
         self._u1_cancel_requested = False
+        if (self._print_session_from_previous_boot and
+                self._first_print_from_top is None):
+            self._first_print_from_top = self._u1_current_sd_position()[0] == 0
         self._print_session_seen_active = True
         self._last_print_state = 'printing'
 
@@ -2612,6 +3310,12 @@ class BMCUManager(object):
                 device.set_transport_paused(False)
                 device.tick(eventtime)
 
+            if (not self._u1_lease_dirty and
+                    eventtime >= getattr(self, '_u1_native_poll_at', 0.0)):
+                self._u1_native_poll_at = eventtime + 2.0
+                if self._u1_native_state_changed():
+                    self._u1_lease_dirty = True
+
             if (self._u1_lease_dirty and
                     self._print_state() not in ('printing', 'paused', 'pause') and
                     eventtime >= self._next_u1_lease_check and
@@ -2700,6 +3404,14 @@ class BMCUManager(object):
             self._pending_device_status[key] = (
                 device, pending[1], dict(current))
             self._status_reconcile_coalesced += 1
+        if not getattr(device, 'runtime_configured', True):
+            # F5: a BMCU that reconnected mid-print needs the full reconcile
+            # (runtime sync) to become ready again. Queue it now; it runs as
+            # soon as the print is paused instead of only after it ends.
+            self._queue_deferred_task(
+                'device-status-reconcile:%s' % key,
+                lambda eventtime, name=key:
+                    self._process_queued_device_status(eventtime, name))
 
         previous_present = list(previous.get('present', [0, 0, 0, 0]))
         current_present = list(current.get('present', [0, 0, 0, 0]))
@@ -5360,6 +6072,30 @@ class BMCUManager(object):
         raise BMCUError(
             'AUTO_REFILL_RESUME_FAILED: printer did not confirm cross-head RESUME')
 
+    def _restore_u1_print_after_restart(self):
+        """F12: a power-loss resume continues a print below its BMCU plan block, so
+        BMCU_PRINT_BEGIN never runs again. Bring back what that block set up, from
+        the saved session: Snapmaker's tool maps (the boot task for them is held
+        while the restore reports "printing") and the tool-change plan, which comes
+        from scanning the same file."""
+        if (not getattr(self, '_print_session_from_previous_boot', False) or
+                not self.print_map_active or not self._snapmaker_platform()):
+            return False
+        self._print_session_from_previous_boot = False
+        for index, (key, _callback) in enumerate(list(self._deferred_tasks)):
+            if key == 'reapply-u1-print-maps':
+                del self._deferred_tasks[index]
+                break
+        logging.info('BMCU restoring the print plan from before the restart '
+                     '(job %s) for the resumed print', self.print_job_id or 'unknown')
+        self._reapply_u1_print_maps()
+        if not self._u1_toolchange_plan:
+            try:
+                self._load_u1_toolchange_plan()
+            except Exception:
+                logging.exception('BMCU could not rescan the resumed print file')
+        return True
+
     def _reapply_u1_print_maps(self):
         if not self.print_map_active:
             return False
@@ -5750,6 +6486,72 @@ class BMCUManager(object):
                 raise
             return endpoint._native_feeder_status()
 
+    def _u1_native_tool_can_take_over(self, endpoint, owner=None):
+        """A print may plan a Head's stock feeder while BMCU filament is in that Head:
+        the tool change to the stock feeder unloads the BMCU route and hands the
+        Head back (_activate_native_u1_route). Allowed only when BMCU simply holds
+        the Head (no work in flight, no safety hold, no disconnect hazard) and the
+        stock path itself reads clear, so the hand-back can't be refused later."""
+        return self._u1_native_take_over_refusal(endpoint, owner) is None
+
+    def _u1_native_take_over_refusal(self, endpoint, owner=None):
+        """None when the take-over is allowed, otherwise the reason it is not."""
+        owner = owner if isinstance(owner, dict) else self._u1_owner_status(endpoint)
+        if owner.get('owner') != 'bmcu':
+            return 'owner is %s' % (owner.get('owner') or 'unknown')
+        self._refresh_u1_disconnect_hazards(endpoint.name)
+        if self._u1_disconnect_hazards.get(endpoint.name):
+            return 'a BMCU disconnect hazard is open on this Head'
+        loaded = len(self._loaded_devices_for_endpoint(endpoint.name))
+        if loaded > 1:
+            return '%d BMCU routes are loaded on this Head' % loaded
+        try:
+            path = endpoint.native_path_status()
+        except Exception as exc:
+            return 'the stock path state could not be read (%s)' % exc
+        if path.get('known') is not True:
+            return 'the stock path state is unknown'
+        state = path.get('channel_state') or 'none'
+        if path.get('busy') is not False:
+            if state == 'preload_finish' and not path.get('preload_clear'):
+                return ("the stock filament is preloaded (preload_finish) and "
+                        "SNAP_PRELOAD_CLEAR is off for this Head, so it counts as "
+                        "occupying the shared path")
+            return 'the stock path is occupied (%s)' % state
+        if path.get('feeder_input_detected') is not True:
+            return 'no filament is detected at the stock feeder input (%s)' % state
+        return None
+
+    def _u1_native_state_changed(self):
+        """True when a Head's stock feeder changed state (loaded, unloaded,
+        preloaded, input in or out) since its lease was last worked out. Nothing
+        else marks the lease stale for those, so the panel kept showing a stock
+        unload or preload as "native filament is loaded" until something unrelated
+        refreshed it."""
+        for endpoint in tuple(self.endpoints.values()):
+            if getattr(endpoint, 'driver', None) != 'snapmaker_u1':
+                continue
+            lease = self._u1_lease_state.get(endpoint.name)
+            path = lease.get('path') if isinstance(lease, dict) else None
+            if not isinstance(path, dict) or not path.get('known'):
+                continue
+            try:
+                feeder = self._u1_native_feeder_status(endpoint)
+            except Exception:
+                continue
+            if not isinstance(feeder, dict):
+                continue
+            now_state = str(feeder.get('channel_state', '') or '').strip().lower() or 'none'
+            was_state = str(path.get('channel_state', '') or '').strip().lower() or 'none'
+            if now_state != was_state:
+                return True
+            now_input = feeder.get('filament_detected')
+            was_input = path.get('feeder_input_detected')
+            if (now_input is not None and was_input is not None and
+                    bool(now_input) != bool(was_input)):
+                return True
+        return False
+
     def _u1_ownership_record(self, endpoint_name):
         records = self.state.data.setdefault('u1_ownership', {})
         record = records.get(endpoint_name)
@@ -5803,7 +6605,7 @@ class BMCUManager(object):
                      record.get('device') != device.name)):
                 return False
             owner = {'device': '', 'device_uid': '', 'channel': -1,
-                     'route_state': 'EMPTY'}
+                     'route_state': 'EMPTY', 'tip_unverified': False}
         elif route_state == protocol.ROUTE_LOADED:
             occupied = self._routes_for_endpoint(
                 endpoint.name, (protocol.ROUTE_LOADED, protocol.ROUTE_UNCERTAIN))
@@ -5827,6 +6629,33 @@ class BMCUManager(object):
             raise
         self._u1_lease_dirty = True
         return True
+
+    def _set_u1_tip_unverified(self, device, channel, unverified):
+        """Record whether the tip of the filament loaded in a U1 Head may stop short
+        of the nozzle (identified there, not loaded by BMCU). Durable, so a restart
+        before the purge doesn't lose it."""
+        endpoint = self._endpoint_for_channel(device, channel)
+        if endpoint is None or endpoint.driver != 'snapmaker_u1':
+            return False
+        record = self._u1_ownership_record(endpoint.name)
+        if bool(record.get('tip_unverified', False)) == bool(unverified):
+            return False
+        record['tip_unverified'] = bool(unverified)
+        try:
+            self.state.save()
+        except Exception:
+            # Not worth failing a good load over; the value in memory still holds.
+            logging.exception('BMCU could not save the %s tip state', endpoint.name)
+        return True
+
+    def _u1_tip_unverified(self, device, channel):
+        endpoint = self._endpoint_for_channel(device, channel)
+        if endpoint is None or endpoint.driver != 'snapmaker_u1':
+            return False
+        record = self._u1_ownership_record(endpoint.name)
+        return bool(record.get('tip_unverified', False) and
+                    int(record.get('channel', -1)) == int(channel) and
+                    record.get('device') == device.name)
 
     def _reconcile_u1_route_ownership(self, endpoint):
         if endpoint.driver != 'snapmaker_u1':
@@ -5957,16 +6786,21 @@ class BMCUManager(object):
                               save=False, close_generation=False,
                               auto=None, require_restore=False,
                               allow_unverified_devices=None,
-                              allow_settled_native_path=False):
+                              allow_settled_native_path=False,
+                              allow_stock_path=False):
 
         if endpoint is None or endpoint.driver != 'snapmaker_u1':
             return False
         path_group = endpoint.shared_path_group()
-        if (endpoint.name in self.endpoint_locks or
-                path_group in self.path_locks):
-            raise BMCUError('%s has an active transition or path lock' % endpoint.name)
-        self.endpoint_locks.add(endpoint.name)
-        self.path_locks.add(path_group)
+        # A background job handing back its own Head already holds that Head's
+        # locks; they are its locks, not a competing transition.
+        job_holds_locks = self._u1_self_job_holds_locks(endpoint)
+        if not job_holds_locks:
+            if (endpoint.name in self.endpoint_locks or
+                    path_group in self.path_locks):
+                raise BMCUError('%s has an active transition or path lock' % endpoint.name)
+            self.endpoint_locks.add(endpoint.name)
+            self.path_locks.add(path_group)
         record = self._u1_ownership_record(endpoint.name)
         original_record = copy.deepcopy(record)
         restore_disabled = None
@@ -5998,6 +6832,10 @@ class BMCUManager(object):
             path_safe = bool(path.get('known') and not path.get('busy'))
             if (allow_settled_native_path and
                     self._u1_uninstall_native_path_settled(path)):
+                path_safe = True
+            if allow_stock_path and path.get('known'):
+                # handing the Head to a stock print: the occupied stock path is
+                # that print's own stock filament
                 path_safe = True
             if not path_safe:
                 raise BMCUError(
@@ -6075,8 +6913,34 @@ class BMCUManager(object):
                         endpoint.name)
             raise
         finally:
-            self.endpoint_locks.discard(endpoint.name)
-            self.path_locks.discard(path_group)
+            if not job_holds_locks:
+                self.endpoint_locks.discard(endpoint.name)
+                self.path_locks.discard(path_group)
+
+    def _u1_self_job_holds_locks(self, endpoint):
+        job = getattr(self, '_u1_ownership_self_job', None)
+        if not isinstance(job, dict) or not job.get('locked'):
+            return False
+        owner = job.get('endpoint')
+        return owner is endpoint or getattr(owner, 'name', owner) == endpoint.name
+
+    def _u1_bmcu_filament_short_of_head(self, endpoint, device, channel):
+        """True when this Channel still feeds from its spool but the Head sensor
+        reads empty: the filament ends upstream of the Head. Not a detached tail,
+        which is past the sensor yet still in the extruder."""
+        if getattr(endpoint, 'driver', '') != 'snapmaker_u1':
+            return False
+        if self._u1_tail_detached_matches(endpoint, device, channel):
+            return False
+        try:
+            present = device.status.get('present', [])
+            if not bool(present[channel]):
+                return False
+            snapshot = endpoint.entry_sensor_snapshot()
+        except Exception:
+            return False
+        return bool(snapshot.get('available') and snapshot.get('coherent') and
+                    snapshot.get('physical_detected') is False)
 
     def _u1_tail_detached_matches(self, endpoint, device, channel):
         if (endpoint is None or endpoint.driver != 'snapmaker_u1' or
@@ -6473,30 +7337,72 @@ class BMCUManager(object):
         return record
 
     def _release_u1_persistent_hold_if_safe(self, endpoint, reason='path empty',
-                                                   close_generation=False):
+                                                   close_generation=False,
+                                                   ignore_job=None,
+                                                   allow_stock_path=False):
+        """Hand a U1 Head back to its stock feeder when that is safe. Each refusal is
+        logged with its reason. ignore_job: a background job releasing its own Head,
+        whose own channel locks and job entry don't count as BMCU ownership.
+        allow_stock_path: the Head goes to a stock print, so stock filament occupying
+        the stock path is that print's own filament, not a reason to refuse."""
         if endpoint is None or endpoint.driver != 'snapmaker_u1':
             return False
         record = self._u1_ownership_record(endpoint.name)
         if not (record.get('persistent_hold') or
                 record.get('native_auto_override_active')):
+            # nothing is held: not a refusal, so not logged
             return False
+        previous = self._u1_ownership_self_job
+        self._u1_ownership_self_job = ignore_job
+        try:
+            why = self._u1_release_refusal(endpoint, allow_stock_path=allow_stock_path)
+            if why:
+                logging.info(
+                    'BMCU kept %s from the stock feeder (%s): %s',
+                    endpoint.name, reason, why)
+                return False
+            return self._handoff_u1_to_native(
+                endpoint, reason=reason, save=True,
+                close_generation=close_generation,
+                allow_stock_path=allow_stock_path)
+        finally:
+            self._u1_ownership_self_job = previous
+
+    def _u1_release_refusal(self, endpoint, allow_stock_path=False):
+        """Why a held U1 Head can't go back to its stock feeder now ('' if it can)."""
         if self._endpoint_has_loaded_or_active_route(endpoint.name):
-            return False
+            busy = [
+                '%s Channel %d %s' % (
+                    getattr(item.get('device'), 'name', item.get('device')),
+                    int(item.get('channel', -1)) + 1,
+                    'in flight' if item.get('inflight') else
+                    'durably loaded' if item.get('durable_loaded') else
+                    'route %s' % item.get('raw_state'))
+                for item in self._u1_endpoint_ownership_evidence(endpoint.name)
+                if (item.get('inflight') or item.get('durable_loaded') or
+                    item.get('raw_state') != protocol.ROUTE_EMPTY)]
+            return 'a BMCU route is loaded or active%s' % (
+                ' (%s)' % ', '.join(busy) if busy else
+                ' (prestage, detached tail or pending follower)')
         self._refresh_u1_disconnect_hazards(endpoint.name)
-        if self._u1_disconnect_hazards.get(endpoint.name):
-            return False
+        hazards = self._u1_disconnect_hazards.get(endpoint.name)
+        if hazards:
+            return 'safety hazard: %s' % self._u1_disconnect_hazard_reason(
+                endpoint.name, hazards)
         assigned = self._assigned_routes_for_endpoint(endpoint.name)
-        unverified = [
+        unverified = sorted({
             device.name for device, _channel in assigned
-            if device.name not in self._u1_devices_reconciled_once]
+            if device.name not in self._u1_devices_reconciled_once})
         if unverified:
-            return False
+            return 'BMCU module(s) not verified since start: %s' % ', '.join(unverified)
         path = endpoint.native_path_status()
-        if not path.get('known') or path.get('busy'):
-            return False
-        return self._handoff_u1_to_native(
-            endpoint, reason=reason, save=True,
-            close_generation=close_generation)
+        if not path.get('known'):
+            return 'stock feeder state is unknown'
+        if path.get('busy') and not allow_stock_path:
+            return 'stock path occupied (feeder state %s, input %s)' % (
+                path.get('channel_state') or '?',
+                'detected' if path.get('feeder_input_detected') else 'clear')
+        return ''
 
     def _ensure_u1_takeover(self, endpoint, save=False):
         try:
@@ -6520,6 +7426,27 @@ class BMCUManager(object):
     def _u1_device_endpoint_unsafe(self, device, endpoint_name):
         channels = self._u1_routes_for_device_endpoint(device, endpoint_name)
         if any(self._route_state(device, channel) != protocol.ROUTE_EMPTY
+               for channel in channels):
+            return True
+        if any(key.startswith(device.name + ':') and
+               isinstance(value, dict) and value.get('endpoint') == endpoint_name
+               for key, value in self.prestaged.items()):
+            return True
+        operation = self.active_operations.get(device.name)
+        if (isinstance(operation, dict) and
+                operation.get('endpoint') == endpoint_name):
+            return True
+        return any(
+            name == device.name and
+            self._channel_endpoint_name(device, channel) == endpoint_name
+            for name, channel in self._u1_background_channel_locks)
+
+    def _u1_device_endpoint_unsettled(self, device, endpoint_name):
+        """Like _u1_device_endpoint_unsafe, but a route the reconnected BMCU
+        reports as LOADED or EMPTY counts as settled."""
+        channels = self._u1_routes_for_device_endpoint(device, endpoint_name)
+        if any(self._route_state(device, channel) not in (
+                protocol.ROUTE_EMPTY, protocol.ROUTE_LOADED)
                for channel in channels):
             return True
         if any(key.startswith(device.name + ':') and
@@ -6610,8 +7537,11 @@ class BMCUManager(object):
                 fresh = bool(
                     device.ready and device.runtime_configured and
                     device.status_reconciled)
+                # Once the BMCU is back and has reported fresh state, trust
+                # it: a LOADED route it confirms is no longer a hazard. Only
+                # an unresolved route or work still in flight keeps the hold.
                 if (not fresh or
-                        self._u1_device_endpoint_unsafe(device, name)):
+                        self._u1_device_endpoint_unsettled(device, name)):
                     remaining.add(device_name)
             reasons = self._u1_disconnect_hazard_reasons.get(name, {})
             for cleared in existing - remaining:
@@ -6784,7 +7714,9 @@ class BMCUManager(object):
         elif (ownership.get('persistent_hold') or
               ownership.get('native_auto_override_active') or
               any(item['claimed'] for item in evidence) or
-              endpoint.name in getattr(self, '_u1_background_jobs', {})):
+              (endpoint.name in getattr(self, '_u1_background_jobs', {}) and
+               getattr(self, '_u1_background_jobs', {}).get(endpoint.name) is not
+               getattr(self, '_u1_ownership_self_job', None))):
             busy = any(
                 item['raw_state'] == protocol.ROUTE_UNCERTAIN or
                 item['inflight'] for item in evidence)
@@ -7395,7 +8327,9 @@ class BMCUManager(object):
             operation_active = bool(
                 endpoint_name in operation_endpoints and
                 operation_channel in (-1, channel, 0xff))
-        if (device.name, channel) in self._u1_background_channel_locks:
+        lock_job = self._u1_background_channel_locks.get((device.name, channel))
+        if (lock_job is not None and
+                lock_job is not getattr(self, '_u1_ownership_self_job', None)):
             operation_active = True
 
         ownership = self.state.data.get('u1_ownership', {}).get(
@@ -8597,10 +9531,13 @@ class BMCUManager(object):
                 next_poll = now + max(minimum_query_interval, poll_interval)
             self.reactor.pause(min(deadline, now + poll_interval))
 
+    FEED_PROGRESS_LOG_S = 10.0
+
     def _wait_feed_operation(self, device, op_id, timeout, endpoint=None,
                              sensor_role='', poll_interval=None,
                              pause_for_critical=False,
-                             interrupt_check=None, cancel_check=None):
+                             interrupt_check=None, cancel_check=None,
+                             channel=None):
         if poll_interval is None:
             poll_interval = (0.100 if endpoint is not None and sensor_role
                              else 0.250)
@@ -8616,6 +9553,14 @@ class BMCUManager(object):
         abort_requested = False
         cancel_requested = False
         next_query = self.reactor.monotonic() + 1.0
+        progress = {'started': self.reactor.monotonic(), 'next': None,
+                    'meters': None}
+        if channel is not None:
+            progress['next'] = progress['started'] + self.FEED_PROGRESS_LOG_S
+            try:
+                progress['meters'] = float(device.status['meters'][channel])
+            except (KeyError, IndexError, TypeError, ValueError):
+                progress['next'] = None
 
         def finish(raw_result):
             result = self._apply_endpoint_sensor_result(
@@ -8738,6 +9683,27 @@ class BMCUManager(object):
                     except Exception:
                         pass
                     next_query = now + 1.0
+                if progress['next'] is not None and now >= progress['next']:
+                    # A slow load (2026-11-26: 99 mm in 100 s) leaves nothing to go
+                    # on without this: how far it got, and what the BMCU was doing.
+                    progress['next'] = now + self.FEED_PROGRESS_LOG_S
+                    try:
+                        status = device.status
+                        moved = (float(status['meters'][channel]) -
+                                 progress['meters']) * 1000.0
+                        logging.info(
+                            'BMCU %s Channel %d feed op %d: %.0f s, %.1f mm moved '
+                            '(%.1f mm/s), buffer %s%%, motor pwm %s, motion %s, '
+                            'present %s, entry sensor %s',
+                            device.name, channel + 1, int(op_id),
+                            now - progress['started'], moved,
+                            moved / max(0.001, now - progress['started']),
+                            status['buffer_pct'][channel],
+                            status['motor_pwm'][channel],
+                            status['motion'][channel],
+                            status['present'][channel], detected)
+                    except Exception:
+                        progress['next'] = None
                 wake = now + poll_interval
                 self.reactor.pause(wake if deadline is None else min(deadline, wake))
             try:
@@ -8760,7 +9726,8 @@ class BMCUManager(object):
             device, op_id, timeout, endpoint, 'entry_sensor',
             poll_interval=poll_interval,
             pause_for_critical=pause_for_critical,
-            interrupt_check=interrupt_check, cancel_check=cancel_check)
+            interrupt_check=interrupt_check, cancel_check=cancel_check,
+            channel=channel)
         result = dict(result or {})
         result['distance_limit_mm'] = float(maximum_mm)
         result['segment_count'] = 1
@@ -8769,7 +9736,8 @@ class BMCUManager(object):
     def _record_error(self, code, device='', channel=-1, endpoint='', phase='', details='', evidence=None):
         self.last_error = {
             'code': code, 'device': device, 'channel': channel,
-            'endpoint': endpoint, 'phase': phase, 'details': details,
+            'endpoint': endpoint, 'phase': phase,
+            'details': _with_stock_feed_hint(details),
             'evidence': evidence or {},
         }
         logging.error('BMCU %s', self.last_error)
@@ -8959,7 +9927,7 @@ class BMCUManager(object):
     @staticmethod
     def _command_pause_error(gcmd, message):
 
-        message = str(message)
+        message = _with_stock_feed_hint(str(message))
         try:
             return gcmd.error(
                 message, action='pause', id=522, index=0, code=0,
@@ -9193,6 +10161,27 @@ class BMCUManager(object):
         except (KeyError, TypeError, ValueError, OverflowError):
             return False
 
+    def _u1_planner_busy(self, request_id):
+        """True while the planner process that took this request is alive and
+        still scanning it."""
+        busy_path = os.path.join(self._u1_planner_result_dir, request_id + '.busy')
+        try:
+            with open(busy_path, 'r') as stream:
+                pid = int(stream.read(32).strip())
+        except (OSError, ValueError):
+            return False
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
     def _read_u1_planner_result(self, path, request_id):
         flags = os.O_RDONLY
         if hasattr(os, 'O_CLOEXEC'):
@@ -9362,6 +10351,7 @@ class BMCUManager(object):
         }, sort_keys=True, separators=(',', ':')).encode('utf-8')
         self._u1_planner_requests += 1
         started = self.reactor.monotonic()
+        busy_logged = False
         try:
             client = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:
@@ -9397,6 +10387,20 @@ class BMCUManager(object):
                                     raise
                                 now = self.reactor.monotonic()
                                 if now >= deadline:
+                                    if (now - started < U1_PLANNER_BUSY_LIMIT_S and
+                                            self._u1_planner_busy(request_id)):
+                                        # Still scanning a large file, not hung.
+                                        if not busy_logged:
+                                            busy_logged = True
+                                            logging.info(
+                                                'BMCU U1 source planner is still '
+                                                'scanning %s after %.1f s; waiting',
+                                                os.path.basename(path),
+                                                now - started)
+                                        deadline = min(
+                                            now + float(self.u1_planner_timeout),
+                                            started + U1_PLANNER_BUSY_LIMIT_S)
+                                        continue
                                     break
                                 self.reactor.pause(min(
                                     deadline, now + self.u1_planner_poll_interval))
@@ -9637,8 +10641,20 @@ class BMCUManager(object):
             str(before.get('channel_state', '')).lower() == 'load_finish')
         with self.printer_critical_section(
                 'snapmaker_u1_stock_auto_feed'):
-            self.gcode.run_script_from_command(
-                'SM_PRINT_AUTO_FEED EXTRUDER=%d' % int(head))
+            previous_inner = self._u1_stock_feed_inner
+            self._u1_stock_feed_inner = True
+            failed_heads = self.__dict__.setdefault(
+                '_u1_stock_feed_failed_heads', set())
+            try:
+                self.gcode.run_script_from_command(
+                    'SM_PRINT_AUTO_FEED EXTRUDER=%d' % int(head))
+            except Exception:
+                # Resume re-runs this load; Snapmaker's state can still say
+                # load_finish then, so remember that the load is a real one.
+                failed_heads.add(int(head))
+                raise
+            finally:
+                self._u1_stock_feed_inner = previous_inner
             after = endpoint.native_path_status()
         after_loaded = bool(
             after.get('known') and
@@ -9649,7 +10665,9 @@ class BMCUManager(object):
                 '(before=%s after=%s)' %
                 (int(head), before.get('channel_state', 'unknown'),
                  after.get('channel_state', 'unknown')))
-        actual_load = not before_loaded
+        retried = int(head) in failed_heads
+        failed_heads.discard(int(head))
+        actual_load = retried or not before_loaded
         self._mark_u1_head_prepared(
             head, source=(source if actual_load else
                           '%s (already loaded before stock auto-feed)' % source))
@@ -9981,6 +10999,38 @@ class BMCUManager(object):
             self._cancel_u1_background_jobs(
                 'print ended before the prepared source was consumed', wait=True)
 
+    def _u1_wait_parked_or_foreground_selected(self, endpoint, timeout,
+                                              background_job=None):
+        """Wait until the Head is safe for a parked prestage (returns False), or
+        until the foreground has selected it for this job's own target (True)."""
+        foreground = bool(
+            isinstance(background_job, dict) and
+            background_job.get('foreground_target_requested') and
+            callable(getattr(endpoint, 'prepare_selected_prestage', None)))
+        if not foreground:
+            endpoint.wait_prestage_safe(timeout)
+            return False
+        deadline = self.reactor.monotonic() + max(0.0, float(timeout))
+        last_error = None
+        while True:
+            try:
+                endpoint.verify_prestage_safe()
+                return False
+            except EndpointError as exc:
+                last_error = exc
+            try:
+                endpoint.verify_selected()
+                return True
+            except Exception:
+                pass
+            now = self.reactor.monotonic()
+            if now >= deadline:
+                raise EndpointError(
+                    'Snapmaker head %d did not become safe for background '
+                    'prestage: %s' % (int(endpoint.get('head_index', -1)),
+                                      last_error))
+            self.reactor.pause(min(deadline, now + 0.05))
+
     def _prestage_u1_to_entry_locked(self, device, channel, endpoint, tool,
                                      cancel_check=None,
                                      allowed_detached_source=None,
@@ -10044,8 +11094,19 @@ class BMCUManager(object):
         else:
             park_timeout = float(endpoint.get(
                 'u1_prestage_park_timeout', 20.0) or 20.0)
-            endpoint.wait_prestage_safe(park_timeout)
-            endpoint.prepare_prestage()
+            if self._u1_wait_parked_or_foreground_selected(
+                    endpoint, park_timeout, background_job):
+                # The foreground picked this Head for this same target while
+                # the job waited for PARKED: continue as a selected-Head arrival
+                # instead of failing the print.
+                target_selected = True
+                logging.info(
+                    'BMCU %s was selected by the foreground for T%d while '
+                    'background prestage waited for PARKED; continuing as a '
+                    'selected-Head arrival', endpoint.name, tool)
+                endpoint.prepare_selected_prestage()
+            else:
+                endpoint.prepare_prestage()
         if self._u1_has_authoritative_entry_sensor(endpoint):
 
             endpoint.require_entry_sensor_snapshot(timeout=1.25)
@@ -10508,14 +11569,17 @@ class BMCUManager(object):
                         'BMCU Snapmaker background prepared native T%d follower '
                         'handoff on %s', target_tool, endpoint.name)
                 else:
+                    # Release ignoring this job's own channel locks and job entry.
+                    # If it's still refused (the reason is logged), the foreground
+                    # tool change retries after consuming this job.
                     if not self._release_u1_persistent_hold_if_safe(
                             endpoint,
                             'background unload prepared the native source',
-                            close_generation=True):
-                        owner = self._u1_owner_status(endpoint)
-                        if owner.get('owner') not in ('native', 'native_busy'):
-                            raise BMCUError(
-                                'native feeder ownership was not restored after background unload')
+                            close_generation=True, ignore_job=job):
+                        job['native_release_deferred'] = True
+                        logging.info(
+                            'BMCU Snapmaker native feeder release on %s deferred '
+                            'to the T%d tool change', endpoint.name, target_tool)
                     job['state'] = 'ready_native'
                     job['phase'] = 'READY_NATIVE'
                     logging.info(
@@ -11944,10 +13008,17 @@ class BMCUManager(object):
             background_job.get('endpoint') is endpoint and
             background_job.get('state') in ('handoff', 'ready', 'partial'))
 
+        # Routes still in flight (a verified prestage) are left alone here.
+        self._settle_u1_routes_after_reconnect(endpoint, gcmd)
         self._validate_endpoint_for_operation(
             endpoint, require_u1_ownership=False)
         self._reconcile_u1_pending_follower_commit(endpoint)
         self._reconcile_generic_pending_follower_commit(endpoint)
+        if self._u1_should_identify_before_load(endpoint, prefetched_u1_target):
+            # Filament nobody accounts for at the Head (a failed or interrupted
+            # load, a manual change): identify it instead of loading on top of it.
+            self._identify_u1_head_filament(
+                endpoint, int(endpoint.get('head_index', -1)), gcmd)
         occupied = self._loaded_devices_for_endpoint(
             endpoint.name, excluded_route=route_key)
         if len(occupied) > 1:
@@ -12022,6 +13093,14 @@ class BMCUManager(object):
                     self._rearm_snapmaker_detached_tail_monitor(
                         device, channel, tool, endpoint)
                 if endpoint.driver == 'snapmaker_u1':
+                    if (self._u1_tip_unverified(device, channel) and
+                            hasattr(endpoint, 'prime_unknown_tip')):
+                        # Identified, not loaded by BMCU: the tip may stop
+                        # short of the nozzle (an interrupted load).
+                        endpoint.prime_unknown_tip(
+                            self._channel_metadata(device, channel).get(
+                                'material', ''))
+                    self._set_u1_tip_unverified(device, channel, False)
                     self._mark_u1_head_prepared(
                         endpoint.get('head_index', -1),
                         source='already-loaded BMCU route selected during print')
@@ -12344,7 +13423,9 @@ class BMCUManager(object):
                 if callable(prepare_load_position):
                     phase = 'POSITION_FOR_LOAD'
                     self._set_phase(device, phase, channel=channel)
-                    prepare_load_position(material, load_temperature_profile)
+                    prepare_feed_position = getattr(
+                        endpoint, 'prepare_feed_position', prepare_load_position)
+                    prepare_feed_position(material, load_temperature_profile)
                     phase = 'ARRIVAL_SEARCH'
                     self._set_phase(device, phase, channel=channel)
                 if arrival_policy.get('sensor_authoritative'):
@@ -12392,9 +13473,11 @@ class BMCUManager(object):
                 if partial_prestage:
                     arrival['continued_from_neutral_precharge'] = True
                 if not arrival.get('ok'):
-                    raise BMCUError('ENDPOINT_NOT_REACHED: %s after %.1f mm' %
+                    raise BMCUError('ENDPOINT_NOT_REACHED: %s after %.1f mm%s' %
                                     (arrival.get('reason'),
-                                     arrival.get('measured_mm', 0.0)))
+                                     arrival.get('measured_mm', 0.0),
+                                     self._arrival_failure_hint(
+                                         endpoint, device, channel)))
                 if (configured_entry_sensor and
                         not arrival.get('sensor_triggered')):
                     raise BMCUError(
@@ -12427,6 +13510,10 @@ class BMCUManager(object):
                          float(arrival.get('measured_mm', 0.0) or 0.0),
                          int(device.status['buffer_pct'][channel])))
 
+                if callable(prepare_load_position):
+                    # fed at the front of the bed: heat and grip at the back
+                    prepare_load_position(material, load_temperature_profile)
+
             generic_contract = (endpoint.driver == 'generic_single_extruder')
             if (not generic_contract and not is_prestaged and
                     not detached_source_handoff):
@@ -12447,8 +13534,18 @@ class BMCUManager(object):
                     device.status['motion'][channel],
                     snapshot.get('physical_detected'), snapshot.get('source'),
                     snapshot.get('enabled'))
-            if self._u1_has_authoritative_entry_sensor(endpoint):
-
+            # Snapmaker U1: the pressure hold starts only once the hotend is
+            # ready, right before the Head extruder turns for the bite. Holding it
+            # through the M109 wait pressed the tip into gears that stood still,
+            # and a tip flattened or wedged there was often never gripped once
+            # they turned (loads stopping just short of the gears, 2026-11-26 and
+            # 2026-12-01). Loads went in when the gears were already turning as
+            # the tip arrived.
+            u1_hold_at_bite = bool(
+                self._u1_has_authoritative_entry_sensor(endpoint) and
+                not detached_source_handoff)
+            if (self._u1_has_authoritative_entry_sensor(endpoint) and
+                    not u1_hold_at_bite):
                 self._set_u1_foreground_load_motion(
                     device, channel, protocol.MOTION_BEFORE_ON_USE)
             if not generic_contract:
@@ -12456,6 +13553,9 @@ class BMCUManager(object):
                     endpoint, 'ensure_bite_ready', material,
                     load_temperature_profile)
             if self._u1_has_authoritative_entry_sensor(endpoint):
+                if u1_hold_at_bite:
+                    self._set_u1_foreground_load_motion(
+                        device, channel, protocol.MOTION_BEFORE_ON_USE)
                 u1_pressure_evidence = self._wait_u1_firmware_pressure_hold(
                     device, channel, endpoint, timeout_s,
                     arrival_evidence=arrival)
@@ -12720,8 +13820,12 @@ class BMCUManager(object):
             phase = ('BEFORE_ON_USE'
                      if endpoint.driver == 'snapmaker_u1' else 'TOOLHEAD_PREPARATION')
             self._set_phase(device, phase, channel=channel)
-            load_ready_evidence = self._endpoint_temperature_call(
-                endpoint, 'load_ready', material, load_temperature_profile)
+            try:
+                load_ready_evidence = self._endpoint_temperature_call(
+                    endpoint, 'load_ready', material, load_temperature_profile)
+            except EndpointError as exc:
+                load_ready_evidence = self._u1_coil_assist_push(
+                    device, channel, endpoint, material, exc)
             if self.debug_enabled and endpoint.driver == 'snapmaker_u1':
                 self._debug_log(
                     'U1 %s BEFORE_ON_USE passive evidence accepted: %s',
@@ -12966,6 +14070,8 @@ class BMCUManager(object):
                     logging.exception(
                         'BMCU could not release U1 ownership after load preflight failure')
 
+        # BMCU loaded and primed it itself: the tip is at the nozzle.
+        self._set_u1_tip_unverified(device, channel, False)
         return True
 
     def _start_delegated_u1_pullback_locked(
@@ -13144,9 +14250,23 @@ class BMCUManager(object):
             context['before_pullback_started'] = True
             self.reactor.pause(self.reactor.monotonic() + 0.2)
 
+            head_empty = self._u1_bmcu_filament_short_of_head(
+                endpoint, device, channel)
+            context['head_empty_skipped_tip'] = head_empty
             if endpoint.driver == 'generic_single_extruder':
                 endpoint.prepare_toolhead_for_pullback(
                     material, reason=reason)
+                tip_result = {}
+            elif head_empty:
+                # The filament ends before the Head sensor (pulled back by hand, or a
+                # load that stopped short), so there is no tip in the extruder to
+                # form. Driving the Head extruder now only trips Snapmaker's runout
+                # check, which pauses the print once this unload is done
+                # (2026-11-26). BMCU's own pullback is enough.
+                logging.info(
+                    'BMCU %s Channel %d filament ends before the %s sensor; '
+                    'skipping tip forming and pulling back with BMCU only',
+                    device.name, channel + 1, endpoint.name)
                 tip_result = {}
             else:
                 tip_result = self._endpoint_temperature_call(
@@ -13185,7 +14305,7 @@ class BMCUManager(object):
                 endpoint.release_filament(material)
                 endpoint.verify_release(material)
                 if (endpoint.driver != 'generic_single_extruder' and
-                        self.release_retract_mm > 0):
+                        not head_empty and self.release_retract_mm > 0):
                     endpoint.extrude(
                         -self.release_retract_mm, self.release_retract_feed)
 
@@ -14297,7 +15417,7 @@ class BMCUManager(object):
         unload_retract_mm = self._finite_gcmd_float(
             gcmd, 'UNLOAD_RETRACT_MM', None, minval=10.0, maxval=2000.0)
         autoload_mm = self._finite_gcmd_float(
-            gcmd, 'AUTOLOAD_MM', None, minval=10.0, maxval=1000.0)
+            gcmd, 'AUTOLOAD_MM', None, minval=10.0, maxval=2000.0)
         logical_tool = gcmd.get_int(
             'TOOL', None, minval=GENERIC_BMCU_TOOL_MIN,
             maxval=GENERIC_LOGICAL_TOOL_LIMIT - 1)
@@ -14719,6 +15839,7 @@ class BMCUManager(object):
             ('NATIVE_FILAMENT_MANAGER', 'native_filament_manager'),
             ('SNAP_FEEDER_TAKEOVER', 'u1_native_feeder_takeover'),
             ('SNAP_REQUIRE_FEEDER_CONFIRMATION', 'u1_require_feeder_confirmation'),
+            ('SNAP_PRELOAD_CLEAR', 'u1_preload_clear'),
             ('AUTO_REFILL', 'auto_refill_enabled'),
             ('TAIL_RUNOUT', 'tail_runout_enabled'),
             ('SNAP_SENSOR_TAKEOVER', 'u1_sensor_takeover'),
@@ -14869,6 +15990,100 @@ class BMCUManager(object):
         gcmd.respond_info(json.dumps(result, indent=2, sort_keys=True))
         if bool(gcmd.get_int('STRICT', 0, minval=0, maxval=1)) and not result['ok']:
             raise gcmd.error('Snapmaker U1 integration check failed for %s' % endpoint_name)
+
+    def _u1_side_endpoints(self, module):
+        result = []
+        for endpoint in tuple(self.endpoints.values()):
+            if getattr(endpoint, 'driver', None) != 'snapmaker_u1':
+                continue
+            try:
+                if endpoint.native_feeder_target()[0] == module:
+                    result.append(endpoint)
+            except Exception:
+                continue
+        return sorted(result, key=lambda endpoint: endpoint._head())
+
+    def _apply_u1_preload_lengths(self):
+        """Put BMCU's saved preload length on Snapmaker's feeder modules. Snapmaker
+        reads preload_length once at startup, so this is re-applied on every start
+        and survives a firmware update rewriting printer.cfg."""
+        applied = {}
+        for module in ('left', 'right'):
+            endpoints = self._u1_side_endpoints(module)
+            if not endpoints:
+                continue
+            feeder = self.printer.lookup_object('filament_feed %s' % module, None)
+            heads = ' and '.join(str(endpoint._head() + 1) for endpoint in endpoints)
+            length = max(endpoint.preload_length_setting() for endpoint in endpoints)
+            if feeder is None or not hasattr(feeder, '_feed_preload_counts'):
+                if length > 0.0:
+                    logging.warning(
+                        'BMCU could not set the %s feeder preload length (Heads %s): this '
+                        'Snapmaker firmware has no _feed_preload_counts; printer.cfg applies',
+                        module, heads)
+                continue
+            if not hasattr(feeder, '_bmcu_printer_cfg_preload_counts'):
+                feeder._bmcu_printer_cfg_preload_counts = int(feeder._feed_preload_counts)
+            if length > 0.0:
+                circumference = endpoints[0]._feeder_wheel_circumference(feeder)
+                counts = int(length / circumference * 2)
+            else:
+                counts = int(feeder._bmcu_printer_cfg_preload_counts)
+            if int(feeder._feed_preload_counts) != counts:
+                feeder._feed_preload_counts = counts
+                logging.info(
+                    'BMCU set the %s feeder preload length (Heads %s) to %s', module, heads,
+                    '%.0f mm' % length if length > 0.0 else "printer.cfg's value")
+            applied[module] = length
+        return applied
+
+    def cmd_SET_PRELOAD(self, gcmd):
+        """BMCU_SET_PRELOAD SIDE=left|right (or HEAD=1-4) LENGTH=<mm>; LENGTH=0 goes
+        back to Snapmaker's printer.cfg value. Applies to both Heads on that feeder."""
+        side = str(gcmd.get('SIDE', '') or '').strip().lower()
+        head = gcmd.get_int('HEAD', 0, minval=0, maxval=16)
+        if not side and head:
+            for endpoint in tuple(self.endpoints.values()):
+                if (getattr(endpoint, 'driver', None) == 'snapmaker_u1' and
+                        endpoint._head() == head - 1):
+                    side = endpoint.native_feeder_target()[0]
+                    break
+        if side not in ('left', 'right'):
+            raise gcmd.error('BMCU_SET_PRELOAD needs SIDE=left or SIDE=right (or HEAD=1-4)')
+        length = gcmd.get_float('LENGTH', minval=0.0, maxval=1500.0)
+        low = SnapmakerU1Endpoint.PRELOAD_LENGTH_MIN_MM
+        if 0.0 < length < low:
+            raise gcmd.error('preload length must be 0 (printer.cfg) or %.0f-1500 mm' % low)
+        targets = self._u1_side_endpoints(side)
+        if not targets:
+            raise gcmd.error('no Snapmaker U1 Head uses the %s feeder' % side)
+        previous = {}
+        for endpoint in targets:
+            previous[endpoint.name] = endpoint.config.get('u1_preload_length', 0.0)
+            endpoint.config['u1_preload_length'] = float(length)
+            self.state.data['endpoints'][endpoint.name]['u1_preload_length'] = float(length)
+        try:
+            self.state.save()
+        except Exception:
+            for endpoint in targets:
+                endpoint.config['u1_preload_length'] = previous[endpoint.name]
+                self.state.data['endpoints'][endpoint.name]['u1_preload_length'] = \
+                    previous[endpoint.name]
+            raise
+        self._apply_u1_preload_lengths()
+        status = targets[0].native_preload_status()
+        heads = ' and '.join(str(endpoint._head() + 1) for endpoint in targets)
+        if not status['supported']:
+            gcmd.respond_info(
+                'BMCU saved the %s feeder preload length, but this Snapmaker firmware '
+                "doesn't expose it; printer.cfg still applies" % side)
+        elif length > 0.0:
+            gcmd.respond_info('BMCU %s feeder (Heads %s) preload length: %.0f mm' %
+                              (side, heads, length))
+        else:
+            gcmd.respond_info("BMCU %s feeder (Heads %s) preload length: printer.cfg's "
+                              'value (about %.0f mm)' % (side, heads, status['printer_cfg_mm']))
+        self._sync_status_cache_runtime()
 
     def cmd_SNAP_FEEDER(self, gcmd):
         self._require_standalone_operation('BMCU_SNAP_FEEDER', gcmd)
@@ -15197,6 +16412,8 @@ class BMCUManager(object):
             endpoint, target_device, target_channel)
         if verified_prestage is not None:
             allowed_uncertain.add(verified_prestage)
+        else:
+            self._settle_u1_routes_after_reconnect(endpoint)
         evidence = self._u1_require_consistent_route_ownership(
             endpoint.name, allowed_uncertain_routes=allowed_uncertain)
         if any(item['claimed'] for item in evidence):
@@ -15209,6 +16426,15 @@ class BMCUManager(object):
 
         owner = self._u1_owner_status(endpoint)
         owner_name = str(owner.get('owner', 'unknown') or 'unknown')
+        if owner_name == 'safety_hold':
+            # A BMCU disconnect set the hold. If it has reconnected and
+            # reported settled state since, reconcile now instead of refusing
+            # every Resume (F5).
+            self._refresh_u1_disconnect_hazards(endpoint.name)
+            if not self._u1_disconnect_hazards.get(endpoint.name):
+                self._reconcile_u1_leases(self.reactor.monotonic(), force=True)
+                owner = self._u1_owner_status(endpoint)
+                owner_name = str(owner.get('owner', 'unknown') or 'unknown')
         if owner_name in ('bmcu', 'bmcu_busy'):
             return False
         if owner_name not in ('native', 'native_busy'):
@@ -15280,6 +16506,10 @@ class BMCUManager(object):
                 detached_source[0], detached_source[1], endpoint,
                 logical_tool=int(route['tool']))
         else:
+            # A finished background unload keeps its channel locks and makes the
+            # Head report BMCU ownership until it is consumed; consume it first so
+            # the ownership check and release below see the real route state.
+            self._consume_u1_background_route(route)
             owner = self._u1_owner_status(endpoint)
             if owner.get('owner') not in ('native', 'native_busy'):
                 released = self._release_u1_persistent_hold_if_safe(
@@ -15297,6 +16527,10 @@ class BMCUManager(object):
                 endpoint.native_feeder_load(printing=True)
                 self._mark_u1_head_prepared(
                     endpoint.get('head_index', -1), source='stock native feeder')
+                # Snapmaker's load just flushed this head (INNER_FLUSH_FILAMENT), so
+                # skip the slicer's pre-extrude that follows, as after a BMCU load.
+                self._u1_preextrude_primed_tools[int(route['tool'])] = (
+                    self.reactor.monotonic())
         self._activate_u1_logical_tool(int(route['tool']), endpoint)
         self._consume_u1_background_route(route)
         return True
@@ -15357,6 +16591,31 @@ class BMCUManager(object):
                 'BMCU selected generic External T0; manual filament is not tracked')
         return True
 
+    def _u1_pending_recovery_is_for(self, tool):
+        pending = self._u1_toolchange_resume_pending
+        return isinstance(pending, dict) and int(pending.get('tool', -1)) == int(tool)
+
+    def _u1_pending_recovery_shares_head(self, tool):
+        pending = self._u1_toolchange_resume_pending
+        if not isinstance(pending, dict) or not pending:
+            return False
+        route = self._u1_logical_route(int(tool))
+        endpoint = route.get('endpoint') if isinstance(route, dict) else None
+        return endpoint is not None and endpoint.name == pending.get('endpoint')
+
+    def _run_pending_u1_recovery(self, gcmd=None):
+        """Run the pending BEFORE_ON_USE recovery for its own tool, from wherever the
+        print next needs that Head (another tool change on it, or the reload when
+        the print resumes)."""
+        pending = self._u1_toolchange_resume_pending
+        if not isinstance(pending, dict) or not pending:
+            return False
+        tool = int(pending.get('tool', -1))
+        logging.info('BMCU running the pending T%d recovery on %s', tool,
+                     pending.get('endpoint'))
+        return self._resume_u1_toolchange_before_on_use(
+            tool, -1, self._u1_temperature_profile(tool=tool), gcmd=gcmd)
+
     def _resume_u1_toolchange_before_on_use(
             self, tool, plan_index, temperature_profile, gcmd=None):
         pending = self._u1_toolchange_resume_pending
@@ -15369,6 +16628,7 @@ class BMCUManager(object):
         if self.active_operations or self._u1_background_jobs:
             raise BMCUError(
                 'U1 toolchange recovery cannot run while BMCU motion is active')
+        self._wait_critical_motion_released()
         if (self._critical_motion_active or self._critical_motion_depth):
             raise BMCUError(
                 'U1 toolchange recovery cannot run during printer motion')
@@ -15383,6 +16643,30 @@ class BMCUManager(object):
         recovery_phase = str(pending.get('phase', 'verify') or 'verify')
         if recovery_phase not in ('verify', 'primed', 'loaded'):
             raise BMCUError('invalid U1 toolchange recovery phase')
+        device.refresh()
+        if (self.U1_RECOVERY_RELOAD_EMPTY and recovery_phase == 'verify' and
+                self._route_states_from_status(device.status)[channel] ==
+                protocol.ROUTE_EMPTY):
+            # The filament was pulled back out of the Head (the user trimmed it, or
+            # Resume settled the route with the Head sensor clear): load it again
+            # from scratch, as a tool change would.
+            logging.info(
+                'BMCU recovery: %s Channel %d is EMPTY; loading T%d again',
+                device.name, channel + 1, int(tool))
+            self._u1_toolchange_resume_pending.clear()
+            previous_profile = getattr(self, '_u1_pending_temperature_profile', None)
+            try:
+                self._u1_pending_temperature_profile = temperature_profile
+                self.load_tool(int(tool), gcmd)
+            finally:
+                self._u1_pending_temperature_profile = previous_profile
+            self._activate_u1_logical_tool(int(tool), endpoint)
+            if plan_index is not None and int(plan_index) >= 0:
+                self._commit_u1_toolchange(plan_index)
+            self._save_runtime()
+            if gcmd is not None:
+                gcmd.respond_info('BMCU loaded T%d again and resumed' % int(tool))
+            return True
         self._lock(
             device, endpoint, 'RESUME BEFORE_ON_USE T%d' % int(tool),
             channel=channel)
@@ -15396,6 +16680,16 @@ class BMCUManager(object):
             if expected_route not in (
                     protocol.ROUTE_UNCERTAIN, protocol.ROUTE_LOADED):
                 raise BMCUError('invalid U1 toolchange recovery route state')
+            if (route_state == protocol.ROUTE_LOADED and
+                    expected_route == protocol.ROUTE_UNCERTAIN):
+                # Another path (the reload when the print resumed) already
+                # completed this load; the recovery has nothing left to do.
+                logging.info(
+                    'BMCU dropped the pending T%d recovery: %s Channel %d is '
+                    'already LOADED', int(tool), device.name, channel + 1)
+                self._u1_toolchange_resume_pending.clear()
+                load_temperature_finalized = True    # nothing was heated here
+                return False
             if route_state != expected_route:
                 raise BMCUError(
                     '%s Channel %d recovery expected %s route, got %s' %
@@ -15415,10 +16709,13 @@ class BMCUManager(object):
 
             if recovery_phase == 'verify':
                 self._set_phase(device, 'RESUME_BEFORE_ON_USE_VERIFY', channel=channel)
-                endpoint.verify_loaded_after_pause(
-                    material=material,
-                    baseline=pending.get('coil_baseline'),
-                    threshold=pending.get('coil_threshold'))
+                # Never accept the load on a coil read alone: the coil drifts over a
+                # pause (2026-11-26, an air print after Resume). Heat, feed it back
+                # to the Head sensor if needed, push it into the gears and check
+                # the coil against a fresh baseline, every time.
+                self._u1_recovery_feed_again(
+                    device, channel, endpoint, material, pending,
+                    temperature_profile)
                 endpoint.suspend_managed_sensors()
                 self._endpoint_temperature_call(
                     endpoint, 'prepare_load', material, temperature_profile,
@@ -15453,6 +16750,7 @@ class BMCUManager(object):
             self.loaded_tools[route_key] = int(tool)
             self.active_tool = int(tool)
             self._mark_print_route_loaded(device, channel, int(tool))
+            self._set_u1_tip_unverified(device, channel, False)
             self.prestaged.pop(route_key, None)
             self._u1_toolchange_resume_pending.clear()
 
@@ -15500,6 +16798,8 @@ class BMCUManager(object):
     def cmd_TOOL_CHANGE(self, gcmd):
         self._require_standalone_operation('BMCU_TOOL_CHANGE', gcmd)
         tool = gcmd.get_int('TOOL', minval=0, maxval=255)
+        if self._print_state() in ('printing', 'paused', 'pause'):
+            self._restore_u1_print_after_restart()
         if self.print_plan_open:
             raise gcmd.error(
                 'BMCU print source plan is not committed; run '
@@ -15518,10 +16818,16 @@ class BMCUManager(object):
                 if is_snapmaker else -1
             temperature_profile = (self._u1_temperature_profile(
                 plan_index, tool=tool) if is_snapmaker else None)
-            if (is_snapmaker and self._u1_toolchange_resume_pending and
-                    self._resume_u1_toolchange_before_on_use(
-                        tool, plan_index, temperature_profile, gcmd=gcmd)):
-                return
+            if is_snapmaker and self._u1_toolchange_resume_pending:
+                if self._u1_pending_recovery_is_for(tool):
+                    if self._resume_u1_toolchange_before_on_use(
+                            tool, plan_index, temperature_profile, gcmd=gcmd):
+                        return
+                elif self._u1_pending_recovery_shares_head(tool):
+                    # Another tool on the Head with the pending recovery: finish that
+                    # recovery first, then this tool change swaps it out normally.
+                    self._run_pending_u1_recovery(gcmd)
+                # A recovery on another Head waits for that Head's next use.
             target_route = self._u1_logical_route(tool) \
                 if is_snapmaker else None
             if is_snapmaker and target_route is not None:
@@ -15618,6 +16924,372 @@ class BMCUManager(object):
         gcmd.respond_info(
             'Snapmaker U1 BMCU cross-head refill resumed from durable journal')
 
+    # Print-start identification of filament found in a Head that BMCU has no
+    # record of (a Head left loaded through an interrupted or manual operation).
+    IDENTIFY_EXTRUDE_MM = 15.0
+    IDENTIFY_MOVED_MM = 6.0      # the channel feeding the Head moves about the extrusion
+    IDENTIFY_STILL_MM = 2.0      # every other channel stays below this
+    IDENTIFY_ROUNDS = 3          # extrusions tried before giving up (buffer slack)
+
+    def _u1_unaccounted_head_filament(self, endpoint):
+        """True when the Head's entry sensor sees filament that neither a loaded
+        BMCU route nor a loaded stock feeder accounts for."""
+        if self._loaded_devices_for_endpoint(endpoint.name):
+            return False
+        try:
+            snapshot = endpoint.require_entry_sensor_snapshot(timeout=1.25)
+        except Exception as exc:
+            logging.info('BMCU could not read %s entry sensor before auto-feed: %s',
+                         endpoint.name, exc)
+            return False
+        if snapshot.get('physical_detected') is not True:
+            return False
+        try:
+            path = endpoint.native_path_status()
+        except Exception:
+            path = {}
+        if str(path.get('channel_state', '') or '').lower() == 'load_finish':
+            return False           # the stock feeder's own load
+        return True
+
+    def _arrival_failure_hint(self, endpoint, device, channel):
+        """What to check when a load didn't reach the Head, for the pause message."""
+        others = [(d, c) for d, c in self._assigned_routes_for_endpoint(endpoint.name)
+                  if not (d is device and int(c) == int(channel))]
+        hint = ('. Check the path for a snag or kink, and that the tip is cut clean')
+        if others:
+            names = []
+            for d, c in others:
+                try:
+                    autoload = self._channel_record(d, c).get('autoload_mm')
+                    names.append('%s Channel %d (autoload %.0f cm)' %
+                                 (d.name, int(c) + 1, float(autoload) / 10.0))
+                except (TypeError, ValueError):
+                    names.append('%s Channel %d' % (d.name, int(c) + 1))
+            hint += ('; this Head is shared, so also check that no other source\'s '
+                     'filament is parked past the splitter (%s: autoload must be '
+                     'shorter than its tube to the splitter)' % ', '.join(names))
+        return hint + '. Clear it, then Resume'
+
+    def _u1_should_identify_before_load(self, endpoint, prefetched=False):
+        """During a print, before loading into a U1 Head: is there filament at its
+        sensor that BMCU must identify first? Not for BMCU's own staged filament
+        (prestaged or prefetched for this Head), which sits at the sensor by design,
+        and only with X/Y homed (identification moves the Head)."""
+        if endpoint is None or endpoint.driver != 'snapmaker_u1' or prefetched:
+            return False
+        if self._print_state() not in ('printing', 'paused', 'pause'):
+            return False
+        if any(isinstance(record, dict) and record.get('endpoint') == endpoint.name
+               for record in tuple(getattr(self, 'prestaged', {}).values())):
+            return False
+        if self._u1_background_jobs.get(endpoint.name):
+            return False
+        toolhead = self.printer.lookup_object('toolhead', None)
+        try:
+            homed = str(toolhead.get_status(self.reactor.monotonic()).get(
+                'homed_axes', '') or '').lower()
+        except Exception:
+            return False
+        if 'x' not in homed or 'y' not in homed:
+            return False
+        return self._u1_unaccounted_head_filament(endpoint)
+
+    def _u1_identify_temperature(self, endpoint, candidates):
+        route = self._first_u1_route_for_endpoint(endpoint.name)
+        tools = []
+        if route is not None:
+            tools.append(int(route.get('tool', -1)))
+        tools += [self._virtual_tool_for_source(device, channel)
+                  for device, channel in candidates]
+        for tool in tools:
+            if tool < 0:
+                continue
+            profile = self._u1_temperature_profile(tool=tool)
+            try:
+                value = float((profile or {}).get('temperature'))
+            except (TypeError, ValueError):
+                continue
+            if 170.0 <= value <= 320.0:
+                return value
+        return 220.0
+
+    def _identify_u1_head_filament(self, endpoint, head, gcmd=None):
+        """Work out which BMCU Channel feeds the unaccounted filament in this Head by
+        extruding a little and watching which Channel's encoder follows, then record
+        that route as LOADED so the normal source selection keeps it or swaps it."""
+        candidates = [(device, channel)
+                      for device, channel in self._assigned_routes_for_endpoint(endpoint.name)
+                      if getattr(device, 'ready', False)]
+        if not candidates:
+            raise BMCUError(
+                'Head %d has filament at its sensor that BMCU has no record of, and '
+                'none of its BMCU Channels is online to check it against' % (head + 1))
+        temperature = self._u1_identify_temperature(endpoint, candidates)
+        logging.info('BMCU Head %d has unrecorded filament at its sensor; identifying it '
+                     'among %s', head + 1, ', '.join(
+                         '%s Channel %d' % (d.name, c + 1) for d, c in candidates))
+        if gcmd is not None:
+            gcmd.respond_info('BMCU: Head %d has filament BMCU has no record of; '
+                              'checking which Channel it is' % (head + 1))
+        self.gcode.run_script_from_command(
+            'T%d A0\nMOVE_TO_DISCARD_FILAMENT_POSITION\nM109 S%.0f' % (head, temperature))
+
+        def meters():
+            values = {}
+            for device, _channel in candidates:
+                if device.name not in values:
+                    status = device.refresh()
+                    values[device.name] = list(status.get('meters') or [])
+            return values
+
+        before = meters()
+        extruded = 0.0
+        # A buffer left compressed by the load gives up its stored filament first,
+        # so the encoder may not turn on the first extrusion. On the printer
+        # (2026-11-26) the first two 15 mm tries saw 0.0 mm and the third 11 mm.
+        for _round in range(self.IDENTIFY_ROUNDS):
+            self.gcode.run_script_from_command(
+                'SAVE_GCODE_STATE NAME=BMCU_IDENTIFY\nM83\nG1 E%.1f F180\nM400\n'
+                'RESTORE_GCODE_STATE NAME=BMCU_IDENTIFY' % self.IDENTIFY_EXTRUDE_MM)
+            extruded += self.IDENTIFY_EXTRUDE_MM
+            self.reactor.pause(self.reactor.monotonic() + 0.6)
+            after = meters()
+            moved = []
+            for device, channel in candidates:
+                try:
+                    delta = abs(float(after[device.name][channel]) -
+                                float(before[device.name][channel])) * 1000.0
+                except (KeyError, IndexError, TypeError, ValueError):
+                    delta = 0.0
+                moved.append((delta, device, channel))
+            moved.sort(key=lambda item: -item[0])
+            followers = [item for item in moved if item[0] >= self.IDENTIFY_MOVED_MM]
+            if followers:
+                break
+        summary = ', '.join('%s Channel %d %.1f mm' % (d.name, c + 1, m)
+                            for m, d, c in moved)
+        unclear = [item for item in moved
+                   if self.IDENTIFY_STILL_MM < item[0] < self.IDENTIFY_MOVED_MM]
+        if len(followers) != 1 or unclear:
+            if not followers and not unclear:
+                uncertain = []
+                for d, c in candidates:
+                    try:
+                        if (self._route_key(d, c) in getattr(
+                                self, '_uncertain_routes', ()) or
+                                self._route_state(d, c) == protocol.ROUTE_UNCERTAIN):
+                            uncertain.append('%s Channel %d' % (d.name, c + 1))
+                    except Exception:
+                        pass
+                if uncertain:
+                    raise BMCUError(
+                        "Head %d has filament at its sensor, but none of its BMCU "
+                        "Channels moved when the Head extruded %.0f mm (%s). %s "
+                        "did not finish loading: push its filament down until the "
+                        "Head's extruder grips it (trim the tip if it is bent), "
+                        "then Resume" % (head + 1, extruded, summary,
+                                         ' or '.join(uncertain)))
+                raise BMCUError(
+                    "Head %d has filament BMCU has no record of, and none of its BMCU "
+                    "Channels moved when the Head extruded %.0f mm (%s). If it is the "
+                    "stock feeder's filament, unload it from the screen; otherwise pull "
+                    "it back and start the print again" % (
+                        head + 1, extruded, summary))
+            raise BMCUError(
+                'Head %d has filament BMCU has no record of, and extruding %.0f mm '
+                "didn't single out one Channel (%s); pull the filament back and start "
+                'the print again' % (head + 1, extruded, summary))
+        _delta, device, channel = followers[0]
+        self._adopt_identified_u1_route(device, channel, endpoint, head)
+        logging.info('BMCU identified the filament in Head %d as %s Channel %d (%s)',
+                     head + 1, device.name, channel + 1, summary)
+        if gcmd is not None:
+            gcmd.respond_info('BMCU: Head %d holds %s Channel %d; recorded it as loaded' %
+                              (head + 1, device.name, channel + 1))
+        return device, channel
+
+    def _u1_device_fresh(self, device):
+        return bool(getattr(device, 'ready', False) and
+                    getattr(device, 'runtime_configured', False) and
+                    getattr(device, 'status_reconciled', False))
+
+    def _settle_u1_routes_after_reconnect(self, endpoint, gcmd=None):
+        """F8: after a BMCU disconnect or a power cut, the host's record of a
+        route and the BMCU can disagree. Trust the BMCU, cross-checked with the
+        Head's own sensor, instead of refusing every Resume:
+
+        * the record says loaded, the BMCU says EMPTY: the firmware finished
+          the pullback while the host was offline, so record EMPTY;
+        * the BMCU says UNCERTAIN and the Head sensor sees filament: the tip
+          is still in the Head, so identify it and record it LOADED;
+        * the BMCU says UNCERTAIN and the Head sensor is clear: nothing grips
+          the tip, so finish the pullback (the firmware stops at its own
+          sensor) and record EMPTY.
+        """
+        if (getattr(endpoint, 'driver', '') != 'snapmaker_u1' or
+                self._print_state() not in ('printing', 'paused', 'pause')):
+            return False
+        evidence = self._u1_endpoint_ownership_evidence(endpoint.name)
+        settled = False
+        for item in evidence:
+            device, channel = item['device'], int(item['channel'])
+            if item['mismatch'] and self._u1_device_fresh(device):
+                self._adopt_live_empty_u1_route(device, channel, endpoint)
+                settled = True
+        # UNCERTAIN on either side: the BMCU's own report, or the host's
+        # journal of an operation the power cut interrupted (the rebooted
+        # firmware forgets it and reports EMPTY while the tip is mid-path).
+        uncertain = [item for item in evidence
+                     if (item['raw_state'] == protocol.ROUTE_UNCERTAIN or
+                         item['route_key'] in self._uncertain_routes) and
+                     not item['inflight'] and
+                     self._u1_device_fresh(item['device'])]
+        if not uncertain:
+            return settled
+        try:
+            snapshot = endpoint.require_entry_sensor_snapshot(timeout=1.25)
+        except Exception as exc:
+            logging.info('BMCU could not read %s entry sensor to settle an '
+                         'UNCERTAIN route: %s', endpoint.name, exc)
+            return settled
+        in_head = snapshot.get('physical_detected')
+        head = int(endpoint.get('head_index', -1))
+        if in_head is True:
+            logging.info('BMCU %s: UNCERTAIN route with filament at the Head '
+                         'sensor; identifying it', endpoint.name)
+            self._identify_u1_head_filament(endpoint, head, gcmd)
+            return True
+        if in_head is False:
+            for item in uncertain:
+                self._finish_interrupted_u1_pullback(
+                    item['device'], int(item['channel']), endpoint, gcmd)
+            return True
+        return settled
+
+    def _settle_u1_uncertain_for_print_start(self, endpoint, gcmd=None):
+        """F18: a Channel left UNCERTAIN on this Head (a failed load, then the
+        print cancelled without confirming the route) made the next print fail at
+        BMCU_PRINT_COMMIT with 'feeder owner is bmcu_busy', which cannot be
+        resumed. Settle it the way a Resume does (F8): identify filament the Head
+        sensor sees, or finish the pullback when the sensor is clear. Only when
+        nothing is moving: no operation in flight and no background job."""
+        if getattr(endpoint, 'driver', '') != 'snapmaker_u1':
+            return False
+        if self.active_operations or endpoint.name in self._u1_background_jobs:
+            return False
+        evidence = self._u1_endpoint_ownership_evidence(endpoint.name)
+        if any(item['inflight'] for item in evidence):
+            return False
+        if not any(item['raw_state'] == protocol.ROUTE_UNCERTAIN or
+                   item['route_key'] in self._uncertain_routes
+                   for item in evidence):
+            return False
+        logging.info('BMCU %s has an UNCERTAIN route at print start; settling it',
+                     endpoint.name)
+        try:
+            return bool(self._settle_u1_routes_after_reconnect(endpoint, gcmd))
+        except Exception as exc:
+            logging.exception('BMCU could not settle %s at print start',
+                              endpoint.name)
+            raise BMCUError(
+                '%s has an UNCERTAIN route that could not be settled at print '
+                'start: %s. Confirm the route in the BMCU panel, then start the '
+                'print again' % (endpoint.name, exc))
+
+    def _adopt_live_empty_u1_route(self, device, channel, endpoint):
+        route_key = self._route_key(device, channel)
+        logging.warning(
+            'BMCU %s Channel %d: host record said loaded on %s but the '
+            'reconnected BMCU reports EMPTY; trusting the BMCU',
+            device.name, channel + 1, endpoint.name)
+        self._commit_u1_route_ownership(device, channel, protocol.ROUTE_EMPTY)
+        self._uncertain_routes.discard(route_key)
+        unloaded_tool = self.loaded_tools.pop(route_key, -1)
+        if self.active_tool == unloaded_tool:
+            self.active_tool = -1
+        self._unmark_print_route(device, channel)
+        try:
+            self._clear_u1_tail_detached(
+                endpoint, device, channel,
+                'reconnected BMCU reports the route EMPTY')
+        except Exception:
+            logging.exception('BMCU could not clear the %s tail journal',
+                              endpoint.name)
+        self._u1_lease_dirty = True
+        self._save_runtime()
+
+    def _finish_interrupted_u1_pullback(self, device, channel, endpoint, gcmd=None):
+        route_key = self._route_key(device, channel)
+        logging.info(
+            'BMCU %s Channel %d: finishing an interrupted pullback from %s '
+            '(Head sensor clear)', device.name, channel + 1, endpoint.name)
+        if gcmd is not None:
+            gcmd.respond_info(
+                'BMCU: finishing the interrupted pullback of %s Channel %d' %
+                (device.name, channel + 1))
+        self._lock(device, endpoint, 'FINISH INTERRUPTED PULLBACK',
+                   channel=channel)
+        try:
+            start_m = float(device.refresh()['meters'][channel])
+            self._set_phase(device, 'PULLBACK', channel=channel)
+            device.set_motion(channel, protocol.MOTION_PULL_BACK)
+            self._wait_pullback_safe(
+                device, channel, self.unload_timeout, start_m=start_m,
+                allow_transient_buffer_extremes=True)
+            device.mark_unloaded(channel)
+            device.refresh()
+            if self._route_state(device, channel) != protocol.ROUTE_EMPTY:
+                raise BMCUError(
+                    'PARK_FAILED: BMCU did not commit Channel %d as EMPTY after '
+                    'finishing the interrupted pullback' % (channel + 1))
+            self._commit_u1_route_ownership(device, channel, protocol.ROUTE_EMPTY)
+            self._uncertain_routes.discard(route_key)
+            unloaded_tool = self.loaded_tools.pop(route_key, -1)
+            if self.active_tool == unloaded_tool:
+                self.active_tool = -1
+            self._unmark_print_route(device, channel)
+            self._u1_lease_dirty = True
+            self._save_runtime()
+        finally:
+            self._unlock(device, endpoint)
+
+    def _adopt_identified_u1_route(self, device, channel, endpoint, head):
+        """Record an identified Channel as LOADED in its Head (the same commit as
+        BMCU_ROUTE_CONFIRM STATE=LOADED, allowed at print start)."""
+        route_key = self._route_key(device, channel)
+        self._lock(device, endpoint, 'ROUTE_IDENTIFY', channel=channel)
+        try:
+            previous = dict(device.refresh())
+            if not (int(previous.get('calibration_valid_mask', 0)) & (1 << channel)):
+                raise BMCUError('%s Channel %d buffer calibration is invalid' %
+                                (device.name, channel + 1))
+            self._require_exclusive_endpoint_route(device, endpoint, channel)
+            # Arm the hold first, as a normal load does: it captures the stock
+            # feeder's baseline while BMCU doesn't yet own the path, which it
+            # refuses to do once the route reads LOADED.
+            self._arm_u1_persistent_hold(
+                endpoint, device, channel,
+                'filament identified in Head %d' % (head + 1))
+            device.mark_loaded(channel)
+            current = dict(device.refresh())
+            if self._route_states_from_status(current)[channel] != protocol.ROUTE_LOADED:
+                self._uncertain_routes.add(route_key)
+                raise BMCUError('%s Channel %d did not confirm LOADED' %
+                                (device.name, channel + 1))
+            self._commit_u1_route_ownership(device, channel, protocol.ROUTE_LOADED)
+            self._uncertain_routes.discard(route_key)
+            # Its tip position is unknown until it is purged to the nozzle.
+            self._set_u1_tip_unverified(device, channel, True)
+            self.device_status_changed(device, previous, current)
+            tool = self._virtual_tool_for_source(device, channel)
+            if tool >= 0:
+                self.loaded_tools[route_key] = tool
+            self._u1_lease_dirty = True
+            self._save_runtime()
+        finally:
+            self._unlock(device, endpoint)
+
     def cmd_SNAP_AUTO_FEED(self, gcmd):
 
         self._require_standalone_operation('BMCU_AUTO_FEED', gcmd)
@@ -15636,7 +17308,11 @@ class BMCUManager(object):
                 'Snapmaker endpoint for physical head %d is unavailable' % head)
 
         try:
+            self._restore_u1_print_after_restart()
             self._require_no_u1_cross_refill_pending()
+            if (self.print_map_active and self._assigned_routes_for_endpoint(endpoint.name)
+                    and self._u1_unaccounted_head_filament(endpoint)):
+                self._identify_u1_head_filament(endpoint, head, gcmd)
             candidates = []
             identities = set()
             if self.print_map_active:
@@ -15910,11 +17586,18 @@ class BMCUManager(object):
             safe_reset_states = (
                 'standby', 'ready', 'idle', 'complete', 'completed',
                 'cancelled', 'canceled', 'error', 'failed')
+            stale_plan = bool(getattr(
+                self, '_print_session_from_previous_boot', False))
             if (self.print_map_active and
-                    print_state not in safe_reset_states):
+                    print_state not in safe_reset_states and not stale_plan):
                 raise gcmd.error(
                     'cannot replace the active BMCU print plan while printer state is %s' %
                     (print_state or 'unknown'))
+            if self.print_map_active and stale_plan:
+                logging.info('BMCU replacing the print plan restored from before '
+                             'the Klipper restart (job %s) with a new print',
+                             self.print_job_id or 'unknown')
+            self._print_session_from_previous_boot = False
             restore_required = bool(self._u1_original or
                 self._u1_map_backup or self._u1_used_backup or
                 self._u1_end_unload_backup)
@@ -16269,7 +17952,22 @@ class BMCUManager(object):
                         'T%d native U1 Head %d endpoint is unavailable' %
                         (tool, head + 1))
                 owner = self._u1_owner_status(endpoint)
+                take_over_refusal = None
+                if owner.get('owner') == 'bmcu':
+                    take_over_refusal = self._u1_native_take_over_refusal(endpoint, owner)
+                if owner.get('owner') == 'bmcu' and take_over_refusal is None:
+                    logging.info(
+                        'BMCU print plan: T%d uses native U1 Head %d, which BMCU '
+                        'filament holds now; it is unloaded when the print switches '
+                        'to the stock feeder', tool, head + 1)
+                    resolved.append((tool, None, None, head))
+                    continue
                 if owner.get('owner') not in ('native', 'native_busy'):
+                    if take_over_refusal:
+                        raise gcmd.error(
+                            'T%d cannot use native U1 Head %d: BMCU filament is in '
+                            'this Head and it cannot hand the Head to the stock '
+                            'feeder because %s' % (tool, head + 1, take_over_refusal))
                     raise gcmd.error(
                         'T%d cannot use native U1 Head %d: owner is %s (%s)' %
                         (tool, head + 1, owner.get('owner', 'unknown'),
@@ -16330,6 +18028,10 @@ class BMCUManager(object):
 
                     self._reconcile_u1_leases(
                         self.reactor.monotonic(), force=True)
+                    owner = self._u1_owner_status(endpoint)
+                    owner_name = owner.get('owner', 'unknown')
+                if (owner_name == 'bmcu_busy' and
+                        self._settle_u1_uncertain_for_print_start(endpoint, gcmd)):
                     owner = self._u1_owner_status(endpoint)
                     owner_name = owner.get('owner', 'unknown')
                 if owner_name == 'native':
@@ -18591,7 +20293,16 @@ class BMCUManager(object):
                             endpoint, 'manual %s route confirmation' % state,
                             close_generation=True)
                         self._clear_resolved_u1_startup_error()
-                    if not self.print_loaded_routes:
+                    if (not self.print_loaded_routes and
+                            getattr(self, '_print_session_from_previous_boot',
+                                    False) and self.print_map_active):
+                        # F12: a print cut by a power loss can still be
+                        # resumed with its saved plan; keep the session. A new
+                        # print replaces it (F11).
+                        self.print_terminal_unload_pending = False
+                        logging.info('BMCU keeping the print plan from before '
+                                     'the restart for a power-loss resume')
+                    elif not self.print_loaded_routes:
                         self.print_terminal_unload_pending = False
                         self._clear_print_session(
                             'all recorded routes manually confirmed empty')
@@ -18793,6 +20504,9 @@ class BMCUManager(object):
 
         endpoint_name = str(gcmd.get('ENDPOINT', '') or '').strip()
         head_value = gcmd.get_int('HEAD', None, minval=1, maxval=4)
+        # The operator states the stock filament was pulled back clear of the shared
+        # tube; the stock feeder still sees it at its input, so it reads occupied.
+        stock_retracted = bool(gcmd.get_int('STOCK_RETRACTED', 0, minval=0, maxval=1))
         if endpoint_name:
             endpoint = self.endpoints.get(endpoint_name)
             if endpoint is None:
@@ -18873,10 +20587,23 @@ class BMCUManager(object):
 
             snapshot = endpoint.require_entry_sensor_snapshot(timeout=1.25, expected=False)
             path = endpoint.native_path_status()
-            if (not path.get('known') or path.get('busy') or
+            if (not path.get('known') or
                     self._endpoint_has_loaded_or_active_route(endpoint_name) or
                     self._u1_disconnect_hazards.get(endpoint_name)):
                 raise BMCUError('%s shared path is not positively EMPTY' % endpoint_name)
+            if path.get('busy'):
+                if not stock_retracted:
+                    raise BMCUError(
+                        '%s stock path reads occupied (stock feeder state %s, filament %s at '
+                        'its input). Pull the filament out of the stock feeder, or - if you '
+                        'pulled it back clear of the shared tube - run again with '
+                        'STOCK_RETRACTED=1' % (
+                            endpoint_name, path.get('channel_state') or '?',
+                            'detected' if path.get('feeder_input_detected') else 'not detected'))
+                logging.warning(
+                    'BMCU %s EMPTY confirmed with STOCK_RETRACTED=1 while the stock path '
+                    'read occupied (feeder state %s)', endpoint_name,
+                    path.get('channel_state') or '?')
             changed = endpoint.commit_native_path_empty(
                 sensor_snapshot=snapshot, manual_confirmation=True)
             self._clear_endpoint_projection(endpoint)
