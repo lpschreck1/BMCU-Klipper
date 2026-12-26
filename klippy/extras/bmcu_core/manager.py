@@ -9532,6 +9532,11 @@ class BMCUManager(object):
             self.reactor.pause(min(deadline, now + poll_interval))
 
     FEED_PROGRESS_LOG_S = 10.0
+    # A feed towards the Head sensor stops when the encoder moved less than
+    # FEED_STUCK_MM in FEED_STUCK_S. A feed that only creeps goes on: 1 mm/s was
+    # seen to arrive (2026-11-26).
+    FEED_STUCK_S = 20.0
+    FEED_STUCK_MM = 2.0
 
     def _wait_feed_operation(self, device, op_id, timeout, endpoint=None,
                              sensor_role='', poll_interval=None,
@@ -9552,6 +9557,9 @@ class BMCUManager(object):
         interrupted = False
         abort_requested = False
         cancel_requested = False
+        stuck = False
+        stuck_from = None            # (time, meters) of the last real advance
+        stuck_revision = None
         next_query = self.reactor.monotonic() + 1.0
         progress = {'started': self.reactor.monotonic(), 'next': None,
                     'meters': None}
@@ -9576,6 +9584,10 @@ class BMCUManager(object):
                 result['cancel_requested'] = True
                 result['ok'] = False
                 result['reason'] = 'cancelled'
+            elif stuck and not sensor_triggered and not result.get('ok'):
+                result = dict(result)
+                result['reason'] = 'stuck (no movement for %.0f s)' % (
+                    self.FEED_STUCK_S,)
             return result
 
         try:
@@ -9595,6 +9607,7 @@ class BMCUManager(object):
                     if deadline is not None:
                         deadline += max(
                             0.0, self.reactor.monotonic() - before)
+                    stuck_from = None        # nobody was watching meanwhile
                 if cancel_requested:
                     if device.connected:
                         try:
@@ -9675,6 +9688,41 @@ class BMCUManager(object):
                     except Exception:
                         pass
 
+                revision = getattr(device, 'status_revision', None)
+                if (channel is not None and sensor_role and
+                        not sensor_triggered and not interrupted and
+                        not abort_requested and revision != stuck_revision):
+                    # Only a new status counts: an old one always looks stuck.
+                    stuck_revision = revision
+                    try:
+                        meters = float(device.status['meters'][channel])
+                        running = (
+                            device.status.get('active_op_state') ==
+                            protocol.OP_STATE_RUNNING and
+                            int(device.status.get('active_op_id', 0)) == int(op_id))
+                    except (KeyError, IndexError, TypeError, ValueError):
+                        running = False
+                    if not running:
+                        stuck_from = None
+                    elif (stuck_from is None or abs(meters - stuck_from[1]) *
+                            1000.0 >= self.FEED_STUCK_MM):
+                        stuck_from = (now, meters)
+                    elif now - stuck_from[0] >= self.FEED_STUCK_S:
+                        logging.info(
+                            'BMCU %s Channel %d feed op %d: no movement for %.0f s '
+                            '(buffer %s%%, motor pwm %s); stopping it',
+                            device.name, channel + 1, int(op_id),
+                            now - stuck_from[0],
+                            device.status['buffer_pct'][channel],
+                            device.status['motor_pwm'][channel])
+                        try:
+                            abort_requested = self._abort_feed_operation(
+                                device, op_id)
+                            stuck = bool(abort_requested)
+                        except Exception:
+                            logging.exception('BMCU could not stop a stuck feed')
+                            stuck_from = None
+
                 if now >= next_query:
                     try:
                         result = device.query_operation(op_id, timeout=0.75)
@@ -9682,6 +9730,14 @@ class BMCUManager(object):
                             return finish(result)
                     except Exception:
                         pass
+                    if channel is not None:
+                        # After printer-critical motion the transport helper is in
+                        # its answers-only mode: it forwards no unasked status when
+                        # only the distance changed. So ask for one.
+                        try:
+                            device.send(protocol.MSG_GET_STATUS)
+                        except Exception:
+                            pass
                     next_query = now + 1.0
                 if progress['next'] is not None and now >= progress['next']:
                     # A slow load (2026-11-26: 99 mm in 100 s) leaves nothing to go
