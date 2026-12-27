@@ -116,7 +116,9 @@ Each channel can have its own PTFE route and target head.
 
 The original Snapmaker feeders can continue to work as native `T0-T3` sources. Their drive, however, is not bidirectional transport for a single filament: the two motor directions operate two separate channels. A stock feeder can feed filament toward the head, but it cannot retract it back through a shared PTFE route.
 
-If stock filament occupies the route, it must be retracted manually before BMCU takes over that route. The simplest approach is to use the stock feeder as an independent source or as the final source in a print, when later automatic filament retraction will not be needed.
+If stock filament occupies the route, it must be retracted manually before BMCU takes over that route. If your stock feeder parks preloaded filament before the point where the BMCU route joins, enable `SNAP_PRELOAD_CLEAR=1` for that head (the **Stock preload parks before the BMCU join** checkbox on the Head's card in the panel, or see [BMCU_SET_ENDPOINT](../../docs/COMMANDS.md#bmcu_set_endpoint)) so a preloaded stock spool can stay in place while BMCU uses the head. BMCU sets the stock feeders' preload length to 850 mm by default (per side; see [BMCU_SET_PRELOAD](../../docs/COMMANDS.md#bmcu_set_preload) or the stock source's **Edit** button in the panel). The simplest approach is to use the stock feeder as an independent source or as the final source in a print, when later automatic filament retraction will not be needed.
+
+A print sliced without the BMCU profile (for example with Snapmaker's own U1 profile, which loads each used head with `SM_PRINT_AUTO_FEED`) has no BMCU print plan. When such a print uses a head that still holds BMCU filament, BMCU unloads that filament and hands the head back to its stock feeder before Snapmaker's own load runs. If it can't do that safely, the print pauses with the reason instead of printing with the BMCU filament.
 
 BMCU works well as a replacement for the stock feeders because every channel can both feed and retract filament. PTFE routes can be configured freely, and the panel can decide whether the final filament remains loaded after a successful print. On the next print, the integration checks the state of every used head: if another BMCU source is loaded on a route, it is safely unloaded before the correct material is loaded.
 
@@ -195,6 +197,32 @@ PAUSE
 ```
 
 The pending replacement state remains active until `LOAD` completes successfully, so another `Resume` attempt can be made after adding filament or removing the cause of the error.
+
+## Pauses you can resume
+
+Every BMCU pause is meant to be resumable: fix what the message says, then press
+Resume.
+
+- **The BMCU loses its USB link, or its transport helper stops.** The pause says to check
+  the BMCU's USB cable and hub. BMCU reconnects by itself within a few seconds of the
+  link coming back, resyncs while the print is paused, and Resume then continues.
+- **A load or unload was cut short by the disconnect.** On Resume, BMCU trusts what the
+  BMCU reports, cross-checked with the Head's filament sensor. If the BMCU says the
+  route is empty, BMCU records it as empty. If it doesn't know and the Head sensor sees
+  filament, BMCU identifies the filament with a short extrusion. If the Head sensor is
+  clear, BMCU finishes the pullback; the firmware stops on its own at its sensor. You
+  don't need `BMCU_ROUTE_CONFIRM` during the print.
+- **Filament BMCU didn't load itself is in a Head** (identified at print start or on
+  Resume). BMCU purges the load-to-nozzle distance plus the normal prime at the discard
+  position before printing, because the tip may stop short of the nozzle.
+- **A background load for a later change fails** (a snag or runout while staging). After
+  you clear it, Resume loads that Head's next BMCU source before the printer checks its
+  sensor.
+- **Snapmaker's own stock load fails** (`move_extrude`). The pause names the Head, counted
+  from 1 as on the screen, and says to recut the tip and check the nozzle.
+- **Power loss.** Take the printer's power-loss resume. BMCU keeps the saved print plan
+  and restores its tool maps and tool-change plan when the resumed print first needs BMCU.
+  If you start a different print instead, it replaces the old plan.
 
 ## OrcaSlicer and Snapmaker Orca
 
