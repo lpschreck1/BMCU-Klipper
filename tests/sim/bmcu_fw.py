@@ -524,6 +524,10 @@ class FakeFirmware(object):
                     self.now_channel = 0xff
                 self.event_counter += 1
                 self.send_status()
+        elif motion == P.MOTION_ON_USE and source.leak_mm_s:
+            # MODEL (TubeOff): the buffer never fills, so the motor keeps feeding
+            source.leaked_mm += source.leak_mm_s * dt
+            source.encoder_mm += source.leak_mm_s * dt
         elif motion == P.MOTION_SEND_OUT:
             # MODEL: a bare SEND_OUT keeps pushing until the buffer is full
             if self.buffer_pct[ch] < 90 and not source.stalled:

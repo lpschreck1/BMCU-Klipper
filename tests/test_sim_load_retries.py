@@ -14,14 +14,14 @@ from sim.runner import Sim
 FRONT = (150.0, 5.0)
 
 
-def make_sim(test, plan=None, spools=None):
+def make_sim(test, plan=None, spools=None, **kwargs):
     sim = Sim.reference_machine()
     test.addCleanup(sim.close)
     sim.boot(15.0)
     sim.setup_u1()
     sim.load_spools(spools or {0: 'PLA grey', 4: 'PLA red', 5: 'PLA blue',
                                3: 'PLA white'})
-    sim.slice(plan or [[0], [4], [5], [3]])
+    sim.slice(plan or [[0], [4], [5], [3]], **kwargs)
     return sim
 
 
@@ -258,6 +258,58 @@ class DefaultTipRecipeTest(unittest.TestCase):
             self.assertEqual(tip, -70.0, key)
 
 
+class SensorSettlesTest(unittest.TestCase):
+    """The Head sensor has no clear reading for a moment while filament passes it
+    (FINDINGS.md F39). An unload read it once and paused the print."""
+
+    def run_with(self, unclear_s, nth=2):
+        sim = make_sim(self, plan=[[4], [6], [5], [7], [4]],
+                       spools={4: 'PLA grey', 5: 'PLA black', 6: 'PLA green',
+                               7: 'PLA lime'})
+        real_assist = E.SnapmakerU1Endpoint.assist_unload
+        real_snapshot = E.SnapmakerU1Endpoint.entry_sensor_snapshot
+        state = {'calls': 0, 'until': None, 'endpoint': None, 'unclear': 0}
+        def assist(endpoint, *args, **kwargs):
+            state['calls'] += 1
+            if state['calls'] == nth:
+                state['endpoint'] = endpoint
+                state['until'] = sim.reactor.monotonic() + unclear_s
+            return real_assist(endpoint, *args, **kwargs)
+        def snapshot(endpoint):
+            result = real_snapshot(endpoint)
+            if (endpoint is state['endpoint'] and
+                    sim.reactor.monotonic() < state['until']):
+                state['unclear'] += 1
+                result = dict(result, available=False, physical_detected=None,
+                              coherent=False, fresh=False, source='adc_debouncing')
+            return result
+        with mock.patch.multiple(E.SnapmakerU1Endpoint, assist_unload=assist,
+                                 entry_sensor_snapshot=snapshot):
+            sim.start()
+            result = sim.run_until_stopped()
+        self.assertGreater(state['unclear'], 0)
+        return sim, result
+
+    def test_a_moment_without_a_reading_does_not_pause(self):
+        for nth in (1, 2, 3):
+            with self.subTest(unload=nth):
+                sim, result = self.run_with(0.2, nth)
+                self.assertEqual(result, 'complete', sim.print_stats.message)
+                self.assertEqual(checks.verify(sim), [])
+                self.assertEqual(sim.world.consistent(), [])
+
+    def test_reading_it_once_pauses(self):
+        with mock.patch.object(E.SnapmakerU1Endpoint, 'SENSOR_SETTLE_S', 0.0):
+            sim, result = self.run_with(0.2)
+        self.assertEqual(result, 'paused')
+        self.assertIn('sensor is unavailable during unload', sim.print_stats.message)
+
+    def test_a_sensor_that_never_settles_still_pauses(self):
+        sim, result = self.run_with(60.0)
+        self.assertEqual(result, 'paused')
+        self.assertIn('sensor is unavailable during unload', sim.print_stats.message)
+
+
 if __name__ == '__main__':
     unittest.main()
 
@@ -333,3 +385,96 @@ class StuckFeedTest(unittest.TestCase):
             return real(device, msg_type, *args, **kwargs)
         with mock.patch.object(D.BMCUDevice, 'send', no_status):
             self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+
+
+class OverfeedTest(unittest.TestCase):
+    """F38: the tube came off at the Head while it printed (real printer, 2026-12-27).
+    BMCU fed about 4 m into the printer and nothing noticed."""
+
+    def sim(self, fault=True):
+        sim = make_sim(self, plan=[[4]] * 3, spools={4: 'PLA red', 5: 'PLA blue'},
+                       extrude_per_segment=600)
+        if fault:
+            sim.inject(F.GcodeLine('SET_PRINT_STATS_INFO TOTAL_LAYER=3 CURRENT_LAYER=2'),
+                       F.TubeOff('bmcu0'))
+        return sim
+
+    def run_to_stop(self, sim):
+        sim.start()
+        return sim.run_until_pause()
+
+    def test_stops_within_40_cm_says_so_and_resume_finishes(self):
+        sim = self.sim()
+        result = self.run_to_stop(sim)
+        self.assertEqual(result.state, 'paused')
+        source = sim.world.sources['bmcu0']
+        self.assertGreater(source.leaked_mm, 100.0)
+        self.assertLess(source.leaked_mm, 400.0)
+        self.assertGreater(sim.manager.last_error['evidence']['used_mm'], 50.0)
+        self.assertEqual(sim.manager.last_error['code'], 'U1_OVERFEED')
+        self.assertIn('Channel 1 but Head 3 used only', sim.manager.last_error['details'])
+        firmware = sim.bmcu.firmware['bmcu0']
+        self.assertEqual(firmware.motion[0], protocol.MOTION_IDLE)
+        leaked = source.leaked_mm
+        sim.settle(60.0)
+        self.assertEqual(source.leaked_mm, leaked)          # it really stopped
+        sim.user.clear_fault()
+        seen = []
+        real = firmware._set_motion
+        def spy(ch, motion):
+            seen.append((ch, motion))
+            return real(ch, motion)
+        firmware._set_motion = spy
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        self.assertIn((0, protocol.MOTION_ON_USE), seen)    # it follows the Head again
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_resume_loads_again_after_the_user_took_the_filament_out(self):
+        sim = self.sim()
+        self.assertEqual(self.run_to_stop(sim).state, 'paused')
+        source = sim.world.sources['bmcu0']
+        sim.user.clear_fault()
+        sim.world.pull(source, source.tip - source.splitter_p + 50.0)
+        sim.settle(5.0)
+        self.assertEqual(sim.user.resume(), 'complete', sim.print_stats.message)
+        self.assertEqual(sim.world.consistent(), [])
+
+    def test_without_the_check_it_keeps_feeding(self):
+        sim = self.sim()
+        with mock.patch.object(M.BMCUManager, 'OVERFEED_MM', 1e9):
+            self.assertEqual(self.run_to_stop(sim).state, 'complete')
+        self.assertGreater(sim.world.sources['bmcu0'].leaked_mm, 300.0)
+
+    def watch(self, samples, session=7):
+        """Feed ``(stamp, fed_mm, used_mm)`` samples to the check; the stops it asks for."""
+        sim = self.sim(fault=False)
+        manager, device = sim.manager, sim.manager.devices[0]
+        stops = []
+        with mock.patch.object(M.BMCUManager, '_stop_overfeed',
+                               lambda manager, *args: stops.append(args)):
+            for index, (stamp, fed, used) in enumerate(samples):
+                live = {'stamp': stamp, 'motion': [protocol.MOTION_ON_USE, 0, 0, 0],
+                        'route': [protocol.ROUTE_LOADED, 0, 0, 0],
+                        'session': session if isinstance(session, int) else session[index],
+                        'meters': [fed / 1000.0, 0.0, 0.0, 0.0]}
+                sim.extruders[2].last_position = float(used)
+                with mock.patch.object(manager, '_read_live_device_status',
+                                       lambda device, live=live: live):
+                    manager._check_device_overfeed(device)
+                sim.reactor.pause(sim.reactor.monotonic() + 0.01)
+        return stops
+
+    def test_scale_difference_over_a_long_print_is_not_an_overfeed(self):
+        self.assertEqual(self.watch([(t, t * 10.5, t * 10.0) for t in range(4000)]), [])
+
+    def test_tip_forming_is_not_an_overfeed(self):
+        self.assertEqual(self.watch([(0, 0, 0), (1, 20, 30), (2, 20, -10), (3, 10, -75),
+                                     (4, 0, -110)]), [])
+
+    def test_an_old_status_does_not_count(self):
+        self.assertEqual(self.watch([(0, 0, 0), (1, 400, 0), (1, 400, 0), (1, 400, 0)]), [])
+        self.assertEqual(len(self.watch([(0, 0, 0), (1, 400, 0), (2, 400, 0)])), 1)
+
+    def test_a_bmcu_restart_starts_over(self):
+        self.assertEqual(self.watch([(0, 0, 0), (1, 900, 5), (2, 900, 9), (3, 900, 12)],
+                                    session=[1, 2, 2, 2]), [])

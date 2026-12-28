@@ -410,6 +410,7 @@ class GcodeMove(object):
                 extruder.print_flow += flow + credit
             extruder.total_e += step
             extruder.e_position += sign * step
+            extruder.last_position = extruder.e_position
             sim.reactor.pause(sim.reactor.monotonic() + step / max(self.speed, 0.1))
             remaining -= step
 

@@ -2001,6 +2001,26 @@ class SnapmakerU1Endpoint(Endpoint):
             return self.entry_sensor_snapshot().get('physical_detected')
         return super(SnapmakerU1Endpoint, self).sensor_detected(role)
 
+    # The Head sensor is sampled every 0.1 s and reads None for one or two samples
+    # each time filament passes it, so give it time to settle before giving up.
+    SENSOR_SETTLE_S = 1.25
+
+    def settled_entry_sensor(self):
+        """The Head sensor's state once it has settled; None if it never does."""
+        started = self.manager.reactor.monotonic()
+        snapshot = first = self.entry_sensor_snapshot()
+        while (snapshot.get('physical_detected') is None and
+               self.manager.reactor.monotonic() - started < self.SENSOR_SETTLE_S):
+            self.manager.reactor.pause(self.manager.reactor.monotonic() + 0.05)
+            snapshot = self.entry_sensor_snapshot()
+        if first.get('physical_detected') is None:
+            logging.info(
+                'BMCU Snapmaker Head %d sensor had no clear reading (%s); after %.2f s: %s (%s)',
+                self._head() + 1, first.get('source'),
+                self.manager.reactor.monotonic() - started,
+                snapshot.get('physical_detected'), snapshot.get('source'))
+        return snapshot.get('physical_detected')
+
     def native_feeder_target(self):
         head = self._head()
         default_module, default_channel = self._FEEDER_MAP[head]
@@ -5031,7 +5051,7 @@ class SnapmakerU1Endpoint(Endpoint):
         limit = _coerce_finite_float(maximum_mm)
         if limit is None or limit < 0.0 or limit > 500.0:
             raise EndpointError('U1 toolhead unload assist must be 0..500 mm')
-        sensor_before = self.sensor_detected('entry_sensor')
+        sensor_before = self.settled_entry_sensor()
 
         if self.delegates_long_unload_to_feeder() and limit <= 0.0:
             return {
@@ -5082,7 +5102,7 @@ class SnapmakerU1Endpoint(Endpoint):
             if settle > 0.0:
                 self.manager.reactor.pause(
                     self.manager.reactor.monotonic() + settle)
-            sensor_after = self.sensor_detected('entry_sensor')
+            sensor_after = self.settled_entry_sensor()
             if sensor_after is None:
                 raise EndpointError(
                     'U1 toolhead filament sensor became unavailable during unload')
@@ -5174,7 +5194,7 @@ class SnapmakerU1Endpoint(Endpoint):
         if not self._command_exists('MOVE_TO_DISCARD_FILAMENT_POSITION'):
             raise EndpointError(
                 'Snapmaker discard-position macro is unavailable')
-        sensor_before = self.sensor_detected('entry_sensor')
+        sensor_before = self.settled_entry_sensor()
         if sensor_before is None:
             raise EndpointError(
                 'Snapmaker head filament sensor is unavailable during tail handoff')
@@ -5206,7 +5226,7 @@ class SnapmakerU1Endpoint(Endpoint):
                     self.manager.reactor.pause(
                         self.manager.reactor.monotonic() +
                         context['settle_s'])
-                sensor = self.sensor_detected('entry_sensor')
+                sensor = self.settled_entry_sensor()
                 if sensor is None:
                     raise EndpointError(
                         'Snapmaker head filament sensor became unavailable during tail handoff')

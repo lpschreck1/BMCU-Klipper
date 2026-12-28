@@ -140,10 +140,20 @@ class FakeHelper(object):
         for conn in self.conns:
             if not conn.closed and not self.stuck:
                 conn.push(transport.encode_message(transport.OP_KEEPALIVE))
+        if self.running and self.link_online and not self.stuck and not self.firmware.silent:
+            self._publish_status()
         # the sidecar polls the firmware for status once a second
         if self.link_online and not self.stuck and self.conns:
             self.firmware.send_status(0)
         return now + 1.0
+
+    def _publish_status(self):
+        """bmcu_transportd's live status file, written whether or not Klipper listens."""
+        status = P.parse_status(self.firmware.status_payload())
+        path = '%s/%s.status.json' % (self.bus.socket_dir, self.name)
+        with open(path, 'w') as stream:
+            json.dump({'name': self.name, 'online': True, 'status': status,
+                       'updated_at': 1.7e9 + self.reactor.monotonic()}, stream)
 
     # -- relaying ------------------------------------------------------------------------
     def host_message(self, conn, message):

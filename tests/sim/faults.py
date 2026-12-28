@@ -292,6 +292,22 @@ class StuckInTube(Snag):
         sim.world.sources[self.source].soft_stall = False
 
 
+class TubeOff(Fault):
+    """The tube comes off at the Head while it prints: the gears still pull the filament
+    they hold, and BMCU feeds the rest into the printer (2026-12-27: 4 m, ~30 mm/s)."""
+    name = 'tube_off'
+
+    def __init__(self, source, mm_s=30.0):
+        self.source = source
+        self.mm_s = float(mm_s)
+
+    def apply(self, sim):
+        sim.world.sources[self.source].leak_mm_s = self.mm_s
+
+    def clear(self, sim):
+        sim.world.sources[self.source].leak_mm_s = 0.0
+
+
 class Clog(Fault):
     """Gears grip but nothing reaches the nozzle; the coil change stays small."""
     name = 'clog'
