@@ -509,6 +509,9 @@ class BMCUManager(object):
         self.printer.register_event_handler(
             'homing:homing_move_end', self._handle_critical_motion_end)
         self._timer = self.reactor.register_timer(self._timer_event)
+        self._overfeed_watch = {}      # (device, channel) -> baseline, see _check_overfeed
+        self._overfeed_stopped = {}    # (device, channel) stopped by it, until Resume
+        self._overfeed_timer = self.reactor.register_timer(self._check_overfeed)
 
     def _state_key(self, device):
         return device.expected_uid or device.uid or device.name
@@ -1673,6 +1676,7 @@ class BMCUManager(object):
             # then this would already have touched the running print.
             head = None
             if self._print_state() in ('paused', 'pause'):
+                self._resume_after_overfeed()
                 self._prepare_u1_resume_projection()
                 head = self._u1_paused_head()
             if head is not None:
@@ -2839,6 +2843,148 @@ class BMCUManager(object):
 
         self._u1_lease_dirty = True
         self.reactor.update_timer(self._timer, self.reactor.NOW)
+        if is_u1:
+            self.reactor.update_timer(
+                self._overfeed_timer, now + self.OVERFEED_CHECK_S)
+
+    # F38 (2026-12-27): a tube came off at the Head while it printed. BMCU follows the
+    # Head by its buffer, which never filled, so it fed about 4 m of filament into the
+    # printer and nothing noticed. Compare what BMCU feeds with what the Head's
+    # extruder takes and pause when BMCU is this much ahead. The allowance covers the
+    # buffer, tip forming and a difference in scale between the two counters.
+    OVERFEED_MM = 150.0
+    OVERFEED_RATIO = 0.10
+    OVERFEED_CHECK_S = 1.0
+    OVERFEED_REBASE_MM = 500.0
+
+    def _read_live_device_status(self, device):
+        """The status the transport helper publishes about once a second. The manager
+        itself takes no BMCU messages while printing (it would cost print timing), so
+        device.status is old then. None when there is nothing to go by."""
+        path = str(device.socket_path)
+        if not path.endswith('.sock'):
+            return None
+        try:
+            with open(path[:-len('.sock')] + '.status.json', 'r') as stream:
+                value = json.loads(stream.read(65536))
+            status = value.get('status')
+            if (not value.get('online') or not isinstance(status, dict) or
+                    value.get('name') != device.name):
+                return None
+            return {'stamp': float(value['updated_at']),
+                    'session': int(status['session_id']),
+                    'motion': [int(v) for v in status['motion']],
+                    'route': [int(v) for v in status['route_state']],
+                    'meters': [float(v) for v in status['meters']]}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+
+    def _check_overfeed(self, eventtime):
+        if self._klippy_disconnecting:
+            return self.reactor.NEVER
+        wake = self.reactor.monotonic() + self.OVERFEED_CHECK_S
+        if self._print_state() != 'printing':
+            self._overfeed_watch.clear()
+            return wake
+        if self._critical_motion_active:
+            return wake
+        try:
+            for device in self.devices:
+                self._check_device_overfeed(device)
+        except Exception:
+            logging.exception('BMCU overfeed check failed; it is off until Klipper restarts')
+            return self.reactor.NEVER
+        return wake
+
+    def _check_device_overfeed(self, device):
+        live = self._read_live_device_status(device)
+        for channel in range(4):
+            key = (device.name, channel)
+            endpoint = self._endpoint_for_channel(device, channel)
+            if (live is None or endpoint is None or
+                    endpoint.driver != 'snapmaker_u1' or
+                    live['motion'][channel] != protocol.MOTION_ON_USE or
+                    live['route'][channel] != protocol.ROUTE_LOADED):
+                self._overfeed_watch.pop(key, None)
+                continue
+            head = int(endpoint.get('head_index', -1))
+            extruder = self.printer.lookup_object(
+                'extruder%s' % (head if head > 0 else ''), None)
+            try:
+                # Planned moves, so slightly ahead of the real ones: the safe side.
+                used = float(getattr(extruder, 'last_position', None))
+            except (TypeError, ValueError):
+                self._overfeed_watch.pop(key, None)
+                continue
+            fed = live['meters'][channel] * 1000.0
+            watch = self._overfeed_watch.get(key)
+            if watch is None or watch['session'] != live['session']:
+                self._overfeed_watch[key] = {
+                    'session': live['session'], 'stamp': live['stamp'],
+                    'fed': fed, 'used': used, 'strikes': 0}
+                continue
+            if live['stamp'] == watch['stamp']:
+                continue                       # nothing new from the BMCU
+            watch['stamp'] = live['stamp']
+            fed_mm, used_mm = fed - watch['fed'], used - watch['used']
+            excess = fed_mm - max(used_mm, 0.0) * (1.0 + self.OVERFEED_RATIO)
+            if excess <= self.OVERFEED_MM:
+                watch['strikes'] = 0
+                if used_mm >= self.OVERFEED_REBASE_MM:
+                    # Keep the scale allowance from growing over a long print.
+                    watch.update(fed=fed, used=used)
+                continue
+            watch['strikes'] += 1
+            if watch['strikes'] < 2:
+                continue
+            self._overfeed_watch.pop(key, None)
+            self._overfeed_stopped[key] = endpoint.name
+            self.reactor.register_callback(
+                lambda now, args=(device, channel, endpoint, head, fed_mm, used_mm):
+                self._stop_overfeed(*args))
+
+    def _stop_overfeed(self, device, channel, endpoint, head, fed_mm, used_mm):
+        message = (
+            'BMCU fed %.0f mm of %s Channel %d but Head %d used only %.0f mm: the '
+            'filament is going somewhere else. Check that the tube is still in Head %d '
+            'and in the splitter, clear the loose filament, then Resume' %
+            (fed_mm, device.name, channel + 1, head + 1, max(used_mm, 0.0), head + 1))
+        self._stop_channel_motion(device, channel)      # first: it is still feeding
+        self._record_error(
+            'U1_OVERFEED', device=device.name, channel=channel, endpoint=endpoint.name,
+            phase='ON_USE', details=message,
+            evidence={'fed_mm': round(fed_mm, 1), 'used_mm': round(used_mm, 1)})
+        try:
+            self.gcode.respond_info('!! ' + message)
+            # The printer ignores a PAUSE inside an excluded object, so try again.
+            for _attempt in range(30):
+                if not self.pause_on_error or self._print_state() != 'printing':
+                    break
+                self.gcode.run_script('PAUSE')
+                self.reactor.pause(self.reactor.monotonic() + 1.0)
+        except Exception:
+            logging.exception('BMCU could not pause after an overfeed')
+
+    def _resume_after_overfeed(self):
+        """On Resume: follow the Head again on a Channel the overfeed check stopped. If
+        the user pulled the filament out of the Head instead, record it as unloaded, so
+        that the resume loads it again."""
+        for key in list(self._overfeed_stopped):
+            endpoint = self.endpoints.get(self._overfeed_stopped.pop(key))
+            device = next((d for d in self.devices if d.name == key[0]), None)
+            channel = key[1]
+            if (device is None or endpoint is None or
+                    self._route_state(device, channel) != protocol.ROUTE_LOADED):
+                continue
+            snapshot = endpoint.require_entry_sensor_snapshot(timeout=1.25)
+            if snapshot.get('physical_detected') is False:
+                logging.info('BMCU resume: %s Channel %d was taken out of %s; loading it '
+                             'again', device.name, channel + 1, endpoint.name)
+                device.mark_unloaded(channel)
+                device.refresh()
+                self._adopt_live_empty_u1_route(device, channel, endpoint)
+            else:
+                self._resume_follow_after_reconcile(device, channel)
 
     def _restore_unrouted_u1_feeder(self, eventtime, endpoint):
         if self._endpoint_routed(endpoint.name):
@@ -12460,7 +12606,7 @@ class BMCUManager(object):
             raise BMCUError(
                 'source BMCU Channel %d became present during detached-tail '
                 'handoff; the route was not released' % (channel + 1))
-        if endpoint.sensor_detected('entry_sensor') is not False:
+        if endpoint.settled_entry_sensor() is not False:
             raise BMCUError(
                 'Snapmaker head sensor did not reach the follower handoff boundary')
         self._mark_u1_tail_sensor_cleared(
