@@ -89,6 +89,10 @@ def _snapshot_value(value):
     return value
 
 
+class BMCUNoFollowerError(BMCUError):
+    """The Head's extruder turned but moved none of its BMCU Channels."""
+
+
 class BMCUManager(object):
     def __init__(self, config):
         self.config = config
@@ -17285,7 +17289,7 @@ class BMCUManager(object):
                     except Exception:
                         pass
                 if uncertain:
-                    raise BMCUError(
+                    raise BMCUNoFollowerError(
                         "Head %d has filament at its sensor, but none of its BMCU "
                         "Channels moved when the Head extruded %.0f mm (%s). %s "
                         "did not finish loading: push its filament down until the "
@@ -17324,7 +17328,9 @@ class BMCUManager(object):
         * the record says loaded, the BMCU says EMPTY: the firmware finished
           the pullback while the host was offline, so record EMPTY;
         * the BMCU says UNCERTAIN and the Head sensor sees filament: the tip
-          is still in the Head, so identify it and record it LOADED;
+          is still in the Head, so identify it and record it LOADED. If the
+          extruder moves no Channel, the tip is short of the gears, so BMCU can
+          pull it back itself and record EMPTY (F40);
         * the BMCU says UNCERTAIN and the Head sensor is clear: nothing grips
           the tip, so finish the pullback (the firmware stops at its own
           sensor) and record EMPTY.
@@ -17345,7 +17351,8 @@ class BMCUManager(object):
         uncertain = [item for item in evidence
                      if (item['raw_state'] == protocol.ROUTE_UNCERTAIN or
                          item['route_key'] in self._uncertain_routes) and
-                     not item['inflight'] and
+                     (not item['inflight'] or
+                      self._u1_orphaned_prestage(item, endpoint)) and
                      self._u1_device_fresh(item['device'])]
         if not uncertain:
             return settled
@@ -17360,7 +17367,15 @@ class BMCUManager(object):
         if in_head is True:
             logging.info('BMCU %s: UNCERTAIN route with filament at the Head '
                          'sensor; identifying it', endpoint.name)
-            self._identify_u1_head_filament(endpoint, head, gcmd)
+            try:
+                self._identify_u1_head_filament(endpoint, head, gcmd)
+            except BMCUNoFollowerError:
+                self._retract_ungripped_u1_filament(
+                    uncertain, endpoint, head, gcmd)
+            else:
+                for item in uncertain:
+                    if self._u1_orphaned_prestage(item, endpoint):
+                        self._drop_prestage_record(item['route_key'])
             return True
         if in_head is False:
             for item in uncertain:
@@ -17368,6 +17383,41 @@ class BMCUManager(object):
                     item['device'], int(item['channel']), endpoint, gcmd)
             return True
         return settled
+
+    def _u1_orphaned_prestage(self, item, endpoint):
+        """F40: a background job staged this Channel at the Head and then died
+        (its BMCU dropped out before the job could pull the filament back). The
+        record it left behind looks like work in flight, but nothing will ever
+        finish it."""
+        staged = self.prestaged.get(item['route_key'])
+        return bool(isinstance(staged, dict) and staged.get('background') and
+                    not item['operation_active'] and
+                    endpoint.name not in self._u1_background_jobs)
+
+    def _retract_ungripped_u1_filament(self, uncertain, endpoint, head,
+                                       gcmd=None):
+        """F40: filament at the Head sensor that the extruder does not grip,
+        left by an interrupted load. Nothing holds the tip, so pull the
+        interrupted Channels back; the Head sensor then has to clear."""
+        offline = sorted({device.name for device, _channel in
+                          self._assigned_routes_for_endpoint(endpoint.name)
+                          if not self._u1_device_fresh(device)})
+        if offline:
+            raise BMCUError(
+                'Head %d has filament at its sensor that its extruder does not '
+                'grip, and %s is offline, so BMCU cannot tell whose it is. '
+                'Reconnect it, then Resume' % (head + 1, ', '.join(offline)))
+        for item in uncertain:
+            self._finish_interrupted_u1_pullback(
+                item['device'], int(item['channel']), endpoint, gcmd)
+        try:
+            endpoint.require_entry_sensor_snapshot(expected=False)
+        except Exception as exc:
+            raise BMCUError(
+                'Head %d still has filament at its sensor after BMCU pulled back '
+                '%s (%s). Pull the filament out of the Head by hand, then Resume' %
+                (head + 1, ' and '.join(self._u1_evidence_label(item)
+                                        for item in uncertain), exc))
 
     def _settle_u1_uncertain_for_print_start(self, endpoint, gcmd=None):
         """F18: a Channel left UNCERTAIN on this Head (a failed load, then the
@@ -17425,7 +17475,7 @@ class BMCUManager(object):
         route_key = self._route_key(device, channel)
         logging.info(
             'BMCU %s Channel %d: finishing an interrupted pullback from %s '
-            '(Head sensor clear)', device.name, channel + 1, endpoint.name)
+            '(nothing grips it)', device.name, channel + 1, endpoint.name)
         if gcmd is not None:
             gcmd.respond_info(
                 'BMCU: finishing the interrupted pullback of %s Channel %d' %
@@ -17447,6 +17497,7 @@ class BMCUManager(object):
                     'finishing the interrupted pullback' % (channel + 1))
             self._commit_u1_route_ownership(device, channel, protocol.ROUTE_EMPTY)
             self._uncertain_routes.discard(route_key)
+            self._drop_prestage_record(route_key)
             unloaded_tool = self.loaded_tools.pop(route_key, -1)
             if self.active_tool == unloaded_tool:
                 self.active_tool = -1
