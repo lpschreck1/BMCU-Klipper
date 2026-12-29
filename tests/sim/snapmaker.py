@@ -43,6 +43,15 @@ class U1Extruder(K.FakeExtruder):
         self.print_flow = 0.0            # of which actually left the nozzle
         self.binding_probe = BindingProbe(sim, index)
 
+    def lane_move(self, delta):
+        """A piece of a move that runs in BMCU's background tip lane."""
+        try:
+            self.world.gear_move(self.index, delta)
+        except W.WorldError as exc:
+            self.sim.lane_problems.append('%s: %s' % (self.name, exc))
+        self.total_e += abs(delta)
+        self.e_position += delta
+
     def find_past_position(self, print_time):
         # Klipper's extruder position is signed: a retract moves it back, so it
         # does not count toward the runout sensor's detection_length
@@ -323,6 +332,14 @@ class GcodeMove(object):
         g.register_command('G92', self.cmd_G92)
         g.register_command('SAVE_GCODE_STATE', self.cmd_save)
         g.register_command('RESTORE_GCODE_STATE', self.cmd_restore)
+        self.base_position = [0.0, 0.0, 0.0, 0.0]
+
+    @property
+    def last_position(self):
+        return self.sim.toolhead.position
+
+    def reset_last_position(self):
+        return None                  # last_position is the toolhead's own here
 
     def get_status(self, eventtime=None):
         pos = self.sim.toolhead.position
@@ -376,6 +393,19 @@ class GcodeMove(object):
     def extrude(self, delta, body=False):
         sim = self.sim
         extruder = sim.toolhead.get_extruder()
+        if delta and extruder.extruder_stepper.stepper.detached:
+            # the printer would run this move without turning the motor
+            sim.lane_lost_moves.append((extruder.name, delta))
+            sim.toolhead.position[3] += delta
+            sim.reactor.pause(sim.reactor.monotonic() + abs(delta) / max(self.speed, 0.1))
+            return
+        if delta:
+            jump = extruder.e_position - sim.toolhead.position[3]
+            if abs(jump) > 0.01:
+                sim.lane_problems.append(
+                    '%s: G1 E%.1f starts %.1f mm from where the motor is: Klipper would '
+                    'shut down' % (extruder.name, delta, jump))
+            sim.toolhead.position[3] = extruder.e_position + delta
         if delta > 0 and not extruder.can_extrude():
             raise K.CommandError("Extrude below minimum temp")
         if sim.print_stats.state == 'printing':
@@ -528,7 +558,8 @@ class SnapmakerMacros(object):
         if toolhead.active != head:
             self.park(toolhead.active)
             self.spend(3.0)
-            toolhead.active = head
+            toolhead.set_extruder(self.sim.extruders[head],
+                                  self.sim.extruders[head].last_position)
         else:
             # MODEL: re-selecting the active head is quick. On the real U1 (2026-11-26)
             # 'already active' and the next command land in the same second as the end

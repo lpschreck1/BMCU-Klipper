@@ -127,8 +127,9 @@ Every guess is marked `# MODEL:` in the code. Summary:
   through the nozzle.
 * **gcode_gen.py**: the tool-change script is hand-translated from the profile (a drift test
   checks the profile still contains its lines).
-* **runner.py**: the early-park tip tail (`BMCU_PARK_HEAD`, the default tip profile) needs
-  Klipper's C step generator and is not simulated; the sim uses Snapmaker's native movements.
+* **klipper.py**: the background tip lane (`BMCU_PARK_HEAD`, the default tip profile) runs
+  BMCU's own code over stand-ins for Klipper's C functions: moves follow their trapezoid, but
+  there is no step timing, pressure advance or step queue limit.
 
 Snapmaker facts taken from source (2.1.0), not guessed: on a pause-action error
 `virtual_sdcard.work_handler` breaks before advancing `file_position`, so **Resume runs the

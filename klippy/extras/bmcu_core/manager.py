@@ -14574,9 +14574,9 @@ class BMCUManager(object):
                 context['pullback_started'] = True
         except Exception:
             tail_ticket = context.get('parked_tip_tail_ticket')
-            if ((context.get('tip_temperature_program_active') or
-                     context.get('tip_fan_program_active')) and
-                    not context.get('parked_tip_tail_complete') and
+            # No background worker will run, so give the extruder its own motion queue
+            # back here; without it the Head cannot extrude until Klipper restarts.
+            if (not context.get('parked_tip_tail_complete') and
                     isinstance(tail_ticket, dict) and 'id' in tail_ticket):
                 try:
                     endpoint.wait_parked_tip_tail(

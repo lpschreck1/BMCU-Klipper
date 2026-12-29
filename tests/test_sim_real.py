@@ -111,11 +111,11 @@ class TrimmerTest(unittest.TestCase):
             self.assertLess(os.path.getsize(trimmed), 1.2e6, original)
 
 
-def run_file(test, path, faults=()):
+def run_file(test, path, faults=(), early_park=True):
     sim = Sim.reference_machine()
     test.addCleanup(sim.close)
     sim.boot(15.0)
-    sim.setup_u1()
+    sim.setup_u1(early_park=early_park)
     with open(path, encoding='utf-8', errors='replace') as stream:
         text = stream.read()
     sim.load_spools(Sim.spools_for_file(text, sim.tools_in(text)))
@@ -278,18 +278,21 @@ class ForegroundSelectedPrestageTest(unittest.TestCase):
             self.skipTest('tests/sim/fixtures/real/bmcu_test_print.gcode not supplied')
         return path
 
-    def run_file(self):
-        sim = run_file(self, self.path())
+    def run_file(self, **kwargs):
+        sim = run_file(self, self.path(), **kwargs)
         # The race needs the foreground's re-select of Head 3 to take a while; with
         # the quick re-select of the real U1 the background job wins it here
         sim.reselect_s = 1.0
         return sim
 
     def test_the_print_completes_without_a_pause(self):
-        sim = self.run_file()
-        sim.start()
-        self.assertEqual(sim.run_until_stopped(), 'complete', sim.print_stats.message)
-        self.assertEqual(checks.verify(sim), [])
+        for early_park in (True, False):
+            with self.subTest(early_park=early_park):
+                sim = self.run_file(early_park=early_park)
+                sim.start()
+                self.assertEqual(sim.run_until_stopped(), 'complete',
+                                 sim.print_stats.message)
+                self.assertEqual(checks.verify(sim), [])
 
     def test_negative_control_the_old_wait_pauses(self):
         from bmcu_core import manager as M
@@ -299,7 +302,8 @@ class ForegroundSelectedPrestageTest(unittest.TestCase):
             return False
         with mock.patch.object(M.BMCUManager, '_u1_wait_parked_or_foreground_selected',
                                old_wait):
-            sim = self.run_file()
+            # with the tip formed attached; F41's earlier park moves the race here
+            sim = self.run_file(early_park=False)
             sim.start()
             state = sim.run_until_stopped()
         self.assertEqual(state, 'paused')

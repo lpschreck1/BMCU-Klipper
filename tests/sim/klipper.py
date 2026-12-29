@@ -5,6 +5,8 @@ Only what BMCU-Klipper and the Snapmaker modules touch. Time is virtual: waiting
 world. See docs/dev/SIMULATOR_PLAN.md section 3.5.
 """
 import re
+import sys
+import types
 
 from . import world as W
 
@@ -376,6 +378,143 @@ class FakeHeater(object):
             self._reactor.pause(self._reactor.monotonic() + 0.5)
 
 
+class FakeTrapq(object):
+    """chelper's motion queue: the moves appended to it."""
+
+    def __init__(self):
+        self.moves = []      # (print_time, accel_t, cruise_t, decel_t, start, signs...)
+
+
+class FakeKinematics(object):
+    def __init__(self):
+        self.position = 0.0
+
+
+class FakeFfiMain(object):
+    @staticmethod
+    def gc(item, free):
+        return item
+
+
+class FakeFfiLib(object):
+    """The C functions BMCU's background tip lane calls (endpoints.py
+    ``queue_background_tip_program``), at behaviour level."""
+
+    extruder_stepper_free = trapq_free = None
+    extruder_stepper_alloc = staticmethod(FakeKinematics)
+    trapq_alloc = staticmethod(FakeTrapq)
+
+    @staticmethod
+    def trapq_append(trapq, print_time, accel_t, cruise_t, decel_t, x, _y, _z,
+                     _rx, _ry, _rz, start_v, cruise_v, accel, _line):
+        trapq.moves.append((print_time, accel_t, cruise_t, decel_t, x,
+                            start_v, cruise_v, accel))
+
+    @staticmethod
+    def trapq_finalize_moves(trapq, print_time, clear_history_time):
+        return None
+
+
+sys.modules['chelper'].get_ffi = lambda: (FakeFfiMain, FakeFfiLib)
+
+
+def move_position(move, time):
+    """Position of one trapezoidal move at ``time``."""
+    start, accel_t, cruise_t, decel_t, x, start_v, cruise_v, accel = move
+    t = min(max(time - start, 0.0), accel_t + cruise_t + decel_t)
+    a = min(t, accel_t)
+    x += (start_v + 0.5 * accel * a) * a
+    c = min(max(t - accel_t, 0.0), cruise_t)
+    x += cruise_v * c
+    d = max(t - accel_t - cruise_t, 0.0)
+    return x + (cruise_v - 0.5 * accel * d) * d
+
+
+class FakeStepperMcu(object):
+    def __init__(self, reactor):
+        self.reactor = reactor
+
+    def estimated_print_time(self, eventtime):
+        return float(eventtime)
+
+    def is_shutdown(self):
+        return False
+
+    def flush_moves(self, print_time, clear_history_time):
+        return None
+
+
+class FakeStepper(object):
+    """An extruder's stepper. The printer's own ``G1 E`` moves go straight to the world
+    (``GcodeMove.extrude``); only moves in a motion queue BMCU attached are generated
+    here. As on the printer, generated steps run on their own: nothing waits for them and
+    nothing takes them back.
+
+    # MODEL: no step timing, no pressure advance, no limit on queued steps."""
+
+    def __init__(self, extruder, reactor):
+        self.extruder = extruder
+        self.reactor = reactor
+        self.mcu = FakeStepperMcu(reactor)
+        self.own_trapq = self.trapq = FakeTrapq()
+        self.own_kinematics = self.kinematics = FakeKinematics()
+        self.committed = []
+
+    @property
+    def detached(self):
+        """BMCU's lane has the stepper: the printer's own E moves would do nothing."""
+        return self.trapq is not self.own_trapq
+
+    @property
+    def running(self):
+        now = self.reactor.monotonic()
+        return any(sum(move[:4]) > now for move in self.committed)
+
+    def get_name(self):
+        return self.extruder.name
+
+    def get_mcu(self):
+        return self.mcu
+
+    def get_trapq(self):
+        return self.trapq
+
+    def set_trapq(self, trapq):
+        old, self.trapq = self.trapq, trapq
+        return old
+
+    def get_stepper_kinematics(self):
+        return self.kinematics
+
+    def set_stepper_kinematics(self, kinematics):
+        old, self.kinematics = self.kinematics, kinematics
+        return old
+
+    def get_commanded_position(self):
+        if self.kinematics is self.own_kinematics:
+            return self.extruder.e_position
+        return self.kinematics.position
+
+    def set_position(self, position):
+        self.kinematics.position = float(position[0])
+
+    def generate_steps(self, flush_time):
+        for move in self.trapq.moves:
+            assert sum(move[:4]) <= flush_time, 'steps left ungenerated'
+            assert move[0] >= self.reactor.monotonic(), 'steps in the past'
+            self.committed.append(move)
+        self.trapq.moves = []
+
+    def step(self, dt):
+        now = self.reactor.monotonic()
+        for move in list(self.committed):
+            delta = move_position(move, now + dt) - move_position(move, now)
+            if delta:
+                self.extruder.lane_move(delta)
+            if sum(move[:4]) <= now + dt:
+                self.committed.remove(move)
+
+
 class FakeExtruder(object):
     """One physical head's extruder. Moves feed the world's gears."""
 
@@ -388,6 +527,10 @@ class FakeExtruder(object):
         self.printing_e_pos = 0.0     # Snapmaker gcode_move accumulates this
         self.last_position = 0.0
         self.park_state = 'parked'
+        self.extruder_stepper = types.SimpleNamespace(
+            stepper=FakeStepper(self, sim_printer.reactor))
+        self.max_e_velocity = 100.0
+        self.max_e_accel = 5000.0
 
     def get_name(self):
         return self.name
@@ -414,10 +557,15 @@ class FakeExtruder(object):
         return [(self.name, 0 if grabbed else 1)]
 
     def get_trapq(self):
+        return self.extruder_stepper.stepper.own_trapq
+
+    def update_move_time(self, flush_time, clear_history_time):
         return None
 
 
 class FakeToolhead(object):
+    PRINT_TIME_LEAD_S = 0.25          # Klipper plans this far ahead (BUFFER_TIME_START)
+
     def __init__(self, printer, extruders):
         self.printer = printer
         self.extruders = extruders
@@ -427,7 +575,9 @@ class FakeToolhead(object):
         self.max_physical_extruder_num = len(extruders)
         self.print_file_line = None
         self.special_queuing_state = 'Main'
-        self.step_generators = []
+        self.step_generators = [e.extruder_stepper.stepper.generate_steps
+                                for e in extruders]
+        self.is_calibrating_flow = False
 
     @property
     def active_name(self):
@@ -435,6 +585,10 @@ class FakeToolhead(object):
 
     def get_extruder(self):
         return self.extruders[self.active]
+
+    def set_extruder(self, extruder, extrude_pos):
+        self.active = extruder.index
+        self.position[3] = extrude_pos
 
     def get_status(self, eventtime=None):
         return {'homed_axes': self.homed_axes,
@@ -450,7 +604,7 @@ class FakeToolhead(object):
         return None
 
     def get_last_move_time(self):
-        return 0.0
+        return self.printer.reactor.monotonic() + self.PRINT_TIME_LEAD_S
 
     def check_busy(self, eventtime):
         return 0.0, 0.0, True
@@ -461,5 +615,3 @@ class FakeToolhead(object):
     def register_lookahead_callback(self, callback):
         callback(0.0)
 
-    def is_calibrating_flow(self):
-        return False

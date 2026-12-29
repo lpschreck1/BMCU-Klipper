@@ -155,6 +155,11 @@ def verify(sim, settle=20.0):
         value = getattr(manager, name, None)
         if value:
             problems.append('lock left behind: %s=%r' % (name, value))
+    # the background tip lane gave every extruder its own motion queue back
+    problems.extend(sim.lane_problems)
+    for extruder in sim.extruders:
+        if extruder.extruder_stepper.stepper.detached:
+            problems.append('%s is still in the background tip lane' % extruder.name)
     # 4. nothing printed dry
     for index, dry in sim.dry_mm().items():
         if dry > DRY_TOLERANCE_MM:

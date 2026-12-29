@@ -73,6 +73,8 @@ class Sim(object):
         self._own_tmp = state_dir is None
         self.persist = {}             # what survives a restart besides the world and state_dir
         self.retired_dry = {}         # dry extrusion of machines thrown away by restart()
+        self.lane_problems = []       # what the background tip lane may not do
+        self.lane_lost_moves = []     # E moves of an extruder whose motor the lane had
         self.pending_faults = []      # (trigger, fault)
         self.watchers = []
         self.active_faults = []
@@ -131,6 +133,7 @@ class Sim(object):
         self.extruders = [S.U1Extruder(self, i) for i in range(4)]
         for ext in self.extruders:
             p.add_object(ext.name, ext)
+            self.reactor.add_stepper(ext.extruder_stepper.stepper.step)
         self.toolhead = K.FakeToolhead(p, self.extruders)
         p.add_object('toolhead', self.toolhead)
         p.add_object('print_stats', self.print_stats)
@@ -189,13 +192,12 @@ class Sim(object):
         channel = F.FEEDERS[module].index(head)
         self.feeders[module].port_changed(channel)
 
-    def setup_u1(self, early_park=False, preload_clear=True):
+    def setup_u1(self, early_park=True, preload_clear=True):
         """Preset, routes (channels 1-2 -> head 3, 3-4 -> head 4).
 
-        # MODEL: the early-park tip tail (``BMCU_PARK_HEAD``) drives Klipper's C step
-        # generator through chelper and is not simulated. Unless ``early_park`` the tip
-        # profile is Snapmaker's own movements, which have no marker: tip forming runs
-        # attached, then the head is parked for the long pullback (endpoints.py:3899).
+        The tip profile is the package default. With ``early_park=False`` it is Snapmaker's
+        own movements, which have no ``BMCU_PARK_HEAD``: the whole tip is formed attached,
+        then the head is parked for the long pullback.
         """
         from bmcu_core import endpoints as E
         self.run_gcode('BMCU_APPLY_PRESET PRESET=snapmaker_u1')

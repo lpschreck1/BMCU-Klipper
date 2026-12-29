@@ -89,8 +89,12 @@ def u1_tip_snapmaker_movement_defaults():
 
 def u1_tip_movement_defaults():
     defaults = u1_tip_snapmaker_movement_defaults()
-    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Not a cure for
-    # missed loads: those came from tips bending while parked (FINDINGS F36).
+    # Rigid: Snapmaker's own moves. The marker is where the last pull out of the melt
+    # ends: the filament is 35 mm out of the nozzle, so the purge can cool and the Head
+    # can leave while the slow 5 mm (12 s) and the last 30 mm run (FINDINGS F41).
+    for key in ('rigid_standard', 'rigid_fine'):
+        defaults[key] = defaults[key].replace(
+            'G1 E-35 F3300\n', 'G1 E-35 F3300\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_standard'] = defaults['soft_standard'].replace(
         'G1 E5 F600\n', 'G1 E5 F600\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_fine'] = defaults['soft_fine'].replace(
@@ -3981,8 +3985,8 @@ class SnapmakerU1Endpoint(Endpoint):
         """Cut and shake the purge off the nozzle. Shaken while soft it smears and
         stays, and builds up over the swaps, so with the filament already out of the
         nozzle (``filament_clear``) it first cools with the fan at full speed, as in
-        Snapmaker's own unload. With the filament still in there (early park, tip
-        not formed yet) it is not kept waiting in the heat."""
+        Snapmaker's own unload. With the filament still in there (a park marker before
+        the pull out of the melt) it is not kept waiting in the heat."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD',
@@ -4015,6 +4019,18 @@ class SnapmakerU1Endpoint(Endpoint):
             'BMCU Snapmaker Head %d cut, wiped and shook off the tip '
             'blob; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
             self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
+
+    U1_TIP_CLEAR_MM = 30.0    # this far back the tip is out of the melt zone
+
+    @classmethod
+    def _tip_clear_at_marker(cls, operations, marker_index):
+        """True if the moves before the park marker end with the filament out of the
+        melt. It starts at the nozzle; what is pushed further leaves it as purge."""
+        tip = 0.0
+        for operation in operations[:marker_index]:
+            if operation.get('kind') == 'move':
+                tip = min(0.0, tip + float(operation['distance']))
+        return tip <= -cls.U1_TIP_CLEAR_MM
 
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
@@ -4092,7 +4108,9 @@ class SnapmakerU1Endpoint(Endpoint):
                 try:
 
                     self.wait_background_tip_marker(parked_tail_ticket['id'])
-                    self._drop_tip_blob_after_tip_forming()
+                    self._drop_tip_blob_after_tip_forming(
+                        filament_clear=self._tip_clear_at_marker(
+                            full_tip_plan, marker_index))
                     self.park_selected_head_for_tip_retract()
                     parked = True
                     self.verify_parked_for_prestage()
@@ -4487,6 +4505,25 @@ class SnapmakerU1Endpoint(Endpoint):
             for key in public_keys if key in ticket
         }
 
+    def _sync_active_extruder_position(self, toolhead, extruder, position,
+                                       before):
+        """Tell the toolhead where the tip program left its extruder. Selecting a Head
+        does that, but after a failed tool change this one can still be the active one:
+        the next E move would then start from the old position, and Klipper would try to
+        make up the difference (40 mm) in one step burst and shut down."""
+        if toolhead is None or toolhead.get_extruder() is not extruder:
+            return
+        if toolhead.get_position()[3] != before:
+            # E moves made meanwhile (a pause retracts) had no motor; drop them, so they
+            # are not stepped late. Without any, a Head change in progress is left alone.
+            toolhead.flush_step_generation()
+            extruder.update_move_time(toolhead.get_last_move_time(), 0.0)
+        gcode_move = self.printer.lookup_object('gcode_move')
+        logical = gcode_move.last_position[3] - gcode_move.base_position[3]
+        toolhead.set_extruder(extruder, position)
+        gcode_move.reset_last_position()
+        gcode_move.base_position[3] = gcode_move.last_position[3] - logical
+
     def _restore_parked_tip_tail_lane(self, ticket):
         if ticket.get('_lane_restored'):
             return
@@ -4523,6 +4560,8 @@ class SnapmakerU1Endpoint(Endpoint):
         extruder.last_position = end_position
 
         toolhead = ticket.get('_toolhead')
+        self._sync_active_extruder_position(
+            toolhead, extruder, end_position, ticket.get('_toolhead_e_position'))
         generator_handler = ticket.get('_generator_handler')
         generator_index = int(ticket.get('_generator_index', -1))
         generators = getattr(toolhead, 'step_generators', None)
@@ -4820,6 +4859,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 '_extruder': extruder,
                 '_mcu': mcu,
                 '_toolhead': toolhead,
+                '_toolhead_e_position': toolhead.get_position()[3],
                 '_generator_index': generator_index,
                 '_generator_handler': generator_handler,
                 '_original_kinematics': original_kinematics,
