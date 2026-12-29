@@ -101,6 +101,7 @@ def u1_tip_movement_defaults():
 def u1_load_gcode_default():
     # Purge handling as in Snapmaker's INNER_FLUSH_FILAMENT: 5 s at full fan, cut,
     # wipe, and the shake last, so what the wiper pulls loose does not stay on it.
+    # Shaken twice (F42): the macro moves to another spot on the edge each time.
     return (
         'MOVE_TO_DISCARD_FILAMENT_POSITION\n'
         'M204 S10000\n'
@@ -115,6 +116,7 @@ def u1_load_gcode_default():
         'G4 P5000\n'
         'INNER_CUTOFF_BASE_DISCARD\n'
         'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4\n'
+        'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'M400\n'
         'M107\n'
@@ -3982,7 +3984,8 @@ class SnapmakerU1Endpoint(Endpoint):
         """Cut and shake the purge off the nozzle. Shaken while soft it smears and
         stays, and builds up over the swaps, so with the filament already out of the
         nozzle (``filament_clear``) it first cools with the fan at full speed, as in
-        Snapmaker's own unload. With the filament still in there (a park marker before
+        Snapmaker's own unload. It is shaken twice, as a scrap that stays on can fall on
+        the plate later (F42). With the filament still in there (a park marker before
         the pull out of the melt) it is not kept waiting in the heat."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
@@ -4006,6 +4009,7 @@ class SnapmakerU1Endpoint(Endpoint):
             self._run(
                 'INNER_CUTOFF_BASE_DISCARD\n'
                 'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2\n'
+                'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
                 'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
                 'G90\n'
                 'M400')

@@ -205,9 +205,10 @@ class PurgeCoolsBeforeItIsShakenOffTest(unittest.TestCase):
         _sim, lines = self.unload()
         cut = lines.index('INNER_CUTOFF_BASE_DISCARD')
         self.assertEqual(lines[cut - 2:cut], ['M106 S255', 'G4 P5000'])
-        self.assertEqual(lines[cut + 1:cut + 3], [
+        self.assertEqual(lines[cut + 1:cut + 5], [
             'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2',
-            'INNER_DISCARD_FILAMENT_BASE_DISCARD'])              # the shake comes last
+            'INNER_DISCARD_FILAMENT_BASE_DISCARD',               # the shake comes last,
+            'INNER_DISCARD_FILAMENT_BASE_DISCARD', 'G90'])       # twice (F42)
         self.assertIn('G1 E-30 F1500', lines[:cut - 2])         # filament is out
         self.assertIn('M106 S0', lines[cut:])                   # fan as it was
 
@@ -218,9 +219,10 @@ class PurgeCoolsBeforeItIsShakenOffTest(unittest.TestCase):
         sim.run_gcode('BMCU_LOAD TOOL=5')
         lines = [line.split(';')[0].strip() for line in sim.gcode.history[start:]]
         cut = lines.index('INNER_CUTOFF_BASE_DISCARD')
-        self.assertEqual(lines[cut - 2:cut + 5], [
+        self.assertEqual(lines[cut - 2:cut + 6], [
             'M106 S255', 'G4 P5000', 'INNER_CUTOFF_BASE_DISCARD',
             'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4',
+            'INNER_DISCARD_FILAMENT_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD', 'M400', 'M107'])
 
     def test_no_wait_with_the_filament_still_in_the_nozzle(self):
