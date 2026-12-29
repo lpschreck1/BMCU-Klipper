@@ -1,5 +1,6 @@
-"""The last part of the tip runs while its Head is already cleaned and parked
-(FINDINGS.md F41). BMCU's own lane code runs here; only Klipper's C functions below it
+"""The last part of the tip runs while its Head is already cleaned and parked: what a
+profile with ``BMCU_PARK_HEAD`` does (soft filament by default; for rigid it was tried and
+taken out again, FINDINGS.md F41). BMCU's own lane code runs here; only Klipper's C functions below it
 are stand-ins (sim/klipper.py ``FakeFfiLib``)."""
 import copy
 import unittest
@@ -46,7 +47,7 @@ class RecipeTest(unittest.TestCase):
     KEYS = ('rigid_standard', 'rigid_fine', 'soft_standard', 'soft_fine')
 
     def test_only_the_marker_differs_from_snapmakers_moves(self):
-        default = E.u1_tip_profile_defaults()['movements']
+        default = Sim.early_park_profile()['movements']
         stock = E.u1_tip_snapmaker_movement_defaults()
         for key in self.KEYS:
             self.assertEqual(default[key].count('BMCU_PARK_HEAD'), 1, key)
@@ -54,7 +55,7 @@ class RecipeTest(unittest.TestCase):
 
     def plan(self, soft, nozzle=0.4, profile=None):
         return E.parse_u1_background_tip_program(
-            profile or E.u1_tip_profile_defaults(),
+            profile or Sim.early_park_profile(),
             {'soft': soft, 'nozzle_diameter': nozzle, 'tip_temp': 220})[:2]
 
     def test_the_rigid_marker_is_after_the_pull_out_of_the_melt(self):
@@ -268,7 +269,7 @@ class FaultsDuringTheTailTest(unittest.TestCase):
         from sim import sweep
         for kind in ('klipper', 'power'):
             with self.subTest(kind=kind):
-                row = sweep.run_restart_case(kind, TipTail(2))
+                row = sweep.run_restart_case(kind, TipTail(2), early_park=True)
                 self.assertIn(row[0], ('resumed', 'no_effect'), row)
                 self.assertNotIn('never fired', row[1])
 

@@ -89,12 +89,9 @@ def u1_tip_snapmaker_movement_defaults():
 
 def u1_tip_movement_defaults():
     defaults = u1_tip_snapmaker_movement_defaults()
-    # Rigid: Snapmaker's own moves. The marker is where the last pull out of the melt
-    # ends: the filament is 35 mm out of the nozzle, so the purge can cool and the Head
-    # can leave while the slow 5 mm (12 s) and the last 30 mm run (FINDINGS F41).
-    for key in ('rigid_standard', 'rigid_fine'):
-        defaults[key] = defaults[key].replace(
-            'G1 E-35 F3300\n', 'G1 E-35 F3300\nBMCU_PARK_HEAD\n', 1)
+    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Parking the Head
+    # during the slow 5 mm (after E-35 F3300) saves 13 s a swap, but left a thin bent
+    # string on a PLA tip that the gears then missed (FINDINGS F41).
     defaults['soft_standard'] = defaults['soft_standard'].replace(
         'G1 E5 F600\n', 'G1 E5 F600\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_fine'] = defaults['soft_fine'].replace(

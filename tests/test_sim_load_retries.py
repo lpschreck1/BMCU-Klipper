@@ -14,7 +14,7 @@ from sim.runner import Sim
 FRONT = (150.0, 5.0)
 
 
-def make_sim(test, plan=None, spools=None, early_park=True, **kwargs):
+def make_sim(test, plan=None, spools=None, early_park=False, **kwargs):
     sim = Sim.reference_machine()
     test.addCleanup(sim.close)
     sim.boot(15.0)
@@ -243,11 +243,13 @@ class DefaultTipRecipeTest(unittest.TestCase):
         return [float(line.split()[1][1:]) for line in script.splitlines()
                 if line.startswith('G1 E')]
 
-    def test_rigid_default_makes_snapmakers_moves(self):
+    def test_rigid_default_is_snapmakers_and_has_no_early_park(self):
+        """F41 tried the marker on the printer: one load in four missed."""
         default = E.u1_tip_profile_defaults()['movements']
         stock = E.u1_tip_snapmaker_movement_defaults()
         for key in ('rigid_standard', 'rigid_fine'):
-            self.assertEqual(self.moves(default[key]), self.moves(stock[key]))
+            self.assertEqual(default[key], stock[key])
+            self.assertNotIn('BMCU_PARK_HEAD', default[key])
 
     def test_the_tip_ends_70_mm_from_the_nozzle(self):
         for key, script in E.u1_tip_snapmaker_movement_defaults().items():
@@ -262,11 +264,9 @@ class SensorSettlesTest(unittest.TestCase):
     (FINDINGS.md F39). An unload read it once and paused the print."""
 
     def run_with(self, unclear_s, nth=2):
-        # Attached tip forming: BMCU still reads the sensor right after the tip there
-        # (same-Head swaps, profiles without a park marker)
         sim = make_sim(self, plan=[[4], [6], [5], [7], [4]],
                        spools={4: 'PLA grey', 5: 'PLA black', 6: 'PLA green',
-                               7: 'PLA lime'}, early_park=False)
+                               7: 'PLA lime'})
         real_assist = E.SnapmakerU1Endpoint.assist_unload
         real_snapshot = E.SnapmakerU1Endpoint.entry_sensor_snapshot
         state = {'calls': 0, 'until': None, 'endpoint': None, 'unclear': 0}

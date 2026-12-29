@@ -127,7 +127,7 @@ Every guess is marked `# MODEL:` in the code. Summary:
   through the nozzle.
 * **gcode_gen.py**: the tool-change script is hand-translated from the profile (a drift test
   checks the profile still contains its lines).
-* **klipper.py**: the background tip lane (`BMCU_PARK_HEAD`, the default tip profile) runs
+* **klipper.py**: the background tip lane (`BMCU_PARK_HEAD`) runs
   BMCU's own code over stand-ins for Klipper's C functions: moves follow their trapezoid, but
   there is no step timing, pressure advance or step queue limit.
 

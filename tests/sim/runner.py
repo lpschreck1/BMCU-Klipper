@@ -192,12 +192,12 @@ class Sim(object):
         channel = F.FEEDERS[module].index(head)
         self.feeders[module].port_changed(channel)
 
-    def setup_u1(self, early_park=True, preload_clear=True):
+    def setup_u1(self, early_park=False, preload_clear=True):
         """Preset, routes (channels 1-2 -> head 3, 3-4 -> head 4).
 
-        The tip profile is the package default. With ``early_park=False`` it is Snapmaker's
-        own movements, which have no ``BMCU_PARK_HEAD``: the whole tip is formed attached,
-        then the head is parked for the long pullback.
+        The tip profile is the package default: rigid filament has no ``BMCU_PARK_HEAD``,
+        so its whole tip is formed attached, then the head is parked for the long pullback.
+        ``early_park`` puts the marker in, as F41 tried on the printer.
         """
         from bmcu_core import endpoints as E
         self.run_gcode('BMCU_APPLY_PRESET PRESET=snapmaker_u1')
@@ -210,13 +210,21 @@ class Sim(object):
             self.run_gcode(
                 'BMCU_SET_FILAMENT %s UNLOAD_RETRACT_MM=%d '
                 'AUTOLOAD_MM=1200' % (self.channel_args(channel), min(2000, int(full))))
-        if not early_park and self.manager is not None:
-            profile = E.u1_tip_profile_defaults()
-            profile['movements'] = E.u1_tip_snapmaker_movement_defaults()
+        if early_park and self.manager is not None:
+            profile = self.early_park_profile()
             self.manager.state.data['u1_tip_profiles'] = {'default': profile}
         for channel, head in self.channel_head.items():
             self.run_gcode('BMCU_SET_OUTPUT %s ENDPOINT=u1_head%d'
                            % (self.channel_args(channel), head))
+
+    @staticmethod
+    def early_park_profile():
+        from bmcu_core import endpoints as E
+        profile = E.u1_tip_profile_defaults()
+        for key in ('rigid_standard', 'rigid_fine'):
+            profile['movements'][key] = profile['movements'][key].replace(
+                'G1 E-35 F3300\n', 'G1 E-35 F3300\nBMCU_PARK_HEAD\n')
+        return profile
 
     @staticmethod
     def channel_args(channel):

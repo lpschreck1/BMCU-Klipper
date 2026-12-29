@@ -111,7 +111,7 @@ class TrimmerTest(unittest.TestCase):
             self.assertLess(os.path.getsize(trimmed), 1.2e6, original)
 
 
-def run_file(test, path, faults=(), early_park=True):
+def run_file(test, path, faults=(), early_park=False):
     sim = Sim.reference_machine()
     test.addCleanup(sim.close)
     sim.boot(15.0)
@@ -302,8 +302,7 @@ class ForegroundSelectedPrestageTest(unittest.TestCase):
             return False
         with mock.patch.object(M.BMCUManager, '_u1_wait_parked_or_foreground_selected',
                                old_wait):
-            # with the tip formed attached; F41's earlier park moves the race here
-            sim = self.run_file(early_park=False)
+            sim = self.run_file()
             sim.start()
             state = sim.run_until_stopped()
         self.assertEqual(state, 'paused')

@@ -208,7 +208,7 @@ def _helper_cases():
 
 
 def run_restart_case(kind, trigger, plan=None, spools=None, hook=None, corrupt=None,
-                     path=None):
+                     path=None, early_park=False):
     """One restart case: ``kind`` ('klipper' or 'power') at ``trigger``; the user then starts
     the print again (klipper) or taps power-loss resume (power). Returns ``(outcome, detail)``
     with the same outcomes as ``run_spec``; ``dirty`` also covers BMCU believing something
@@ -216,7 +216,7 @@ def run_restart_case(kind, trigger, plan=None, spools=None, hook=None, corrupt=N
     sim = Sim.reference_machine()
     try:
         sim.boot(15.0)
-        sim.setup_u1()
+        sim.setup_u1(early_park=early_park)
         _load_print(sim, plan, spools, path)
         if hook is not None:
             hook(sim)
