@@ -4487,6 +4487,25 @@ class SnapmakerU1Endpoint(Endpoint):
             for key in public_keys if key in ticket
         }
 
+    def _sync_active_extruder_position(self, toolhead, extruder, position,
+                                       before):
+        """Tell the toolhead where the tip program left its extruder. Selecting a Head
+        does that, but after a failed tool change this one can still be the active one:
+        the next E move would then start from the old position, and Klipper would try to
+        make up the difference (40 mm) in one step burst and shut down."""
+        if toolhead is None or toolhead.get_extruder() is not extruder:
+            return
+        if toolhead.get_position()[3] != before:
+            # E moves made meanwhile (a pause retracts) had no motor; drop them, so they
+            # are not stepped late. Without any, a Head change in progress is left alone.
+            toolhead.flush_step_generation()
+            extruder.update_move_time(toolhead.get_last_move_time(), 0.0)
+        gcode_move = self.printer.lookup_object('gcode_move')
+        logical = gcode_move.last_position[3] - gcode_move.base_position[3]
+        toolhead.set_extruder(extruder, position)
+        gcode_move.reset_last_position()
+        gcode_move.base_position[3] = gcode_move.last_position[3] - logical
+
     def _restore_parked_tip_tail_lane(self, ticket):
         if ticket.get('_lane_restored'):
             return
@@ -4523,6 +4542,8 @@ class SnapmakerU1Endpoint(Endpoint):
         extruder.last_position = end_position
 
         toolhead = ticket.get('_toolhead')
+        self._sync_active_extruder_position(
+            toolhead, extruder, end_position, ticket.get('_toolhead_e_position'))
         generator_handler = ticket.get('_generator_handler')
         generator_index = int(ticket.get('_generator_index', -1))
         generators = getattr(toolhead, 'step_generators', None)
@@ -4820,6 +4841,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 '_extruder': extruder,
                 '_mcu': mcu,
                 '_toolhead': toolhead,
+                '_toolhead_e_position': toolhead.get_position()[3],
                 '_generator_index': generator_index,
                 '_generator_handler': generator_handler,
                 '_original_kinematics': original_kinematics,
