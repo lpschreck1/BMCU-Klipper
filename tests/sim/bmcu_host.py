@@ -474,7 +474,11 @@ class BmcuRig(object):
         self.patches = []
         self.firmware = {}
         self.helpers = {}
-        self.start(config_values)
+        try:
+            self.start(config_values)
+        except Exception:
+            self.stop()              # or the fake os/socket stay in place for later tests
+            raise
 
     # -- patching ----------------------------------------------------------------------------
     def _patch(self, obj, name, value):

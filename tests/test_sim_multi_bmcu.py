@@ -1,4 +1,5 @@
 """More than one BMCU on the U1: 1-7 units, T4-T31, any Channel to any Head."""
+import os
 import unittest
 from unittest import mock
 
@@ -50,6 +51,8 @@ class SizeTest(MultiBmcuTest):
         with self.assertRaises(Exception) as ctx:
             bmcu_host.attach(sim, {'devices': lines}, with_device=False)
         self.assertIn('at most 7 BMCU', str(ctx.exception))
+        # the failed start puts the real modules back for the tests after it
+        self.assertIs(bmcu_host.manager_mod.os, os)
 
 
 class TwoBmcuPrintTest(MultiBmcuTest):
