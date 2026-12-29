@@ -303,6 +303,11 @@ class SensorSettlesTest(unittest.TestCase):
             sim, result = self.run_with(0.2)
         self.assertEqual(result, 'paused')
         self.assertIn('sensor is unavailable during unload', sim.print_stats.message)
+        # F40: the tip is above the gears but still at the sensor; Resume pulls it back
+        outcome = checks.recover(sim, ('clear_fault',), start=False)
+        self.assertEqual((outcome.state, outcome.resumes, outcome.problems),
+                         ('complete', 1, []))
+        self.assertEqual(checks.verify(sim), [])
 
     def test_a_sensor_that_never_settles_still_pauses(self):
         sim, result = self.run_with(60.0)

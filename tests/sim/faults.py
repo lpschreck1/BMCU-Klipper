@@ -125,8 +125,7 @@ class BmcuMoving(PhaseTrigger):
         self.fired = False
 
     def poll(self, sim):
-        fw = sim.bmcu.fw
-        ch = self.channel
+        fw, ch = sim.bmcu.fw_for(self.channel)
         active = (load_activity if self.direction == 'load' else unload_activity)(fw, ch)
         encoder = fw.source(ch).encoder_mm
         if not active:
@@ -167,9 +166,11 @@ class BeforeOnUse(PhaseTrigger):
 
     def poll(self, sim):
         from bmcu_core import protocol as P
-        fw = sim.bmcu.fw
-        return any(fw.motion[ch] == P.MOTION_BEFORE_ON_USE and
-                   sim.channel_head[ch] == self.head for ch in range(4))
+        for number, head in sim.channel_head.items():
+            fw, ch = sim.bmcu.fw_for(number)
+            if head == self.head and fw.motion[ch] == P.MOTION_BEFORE_ON_USE:
+                return True
+        return False
 
 
 class Prestaging(PhaseTrigger):
@@ -184,9 +185,8 @@ class Prestaging(PhaseTrigger):
 
     def poll(self, sim):
         head = sim.channel_head[self.tool - 4]
-        fw = sim.bmcu.fw
-        if not any(load_activity(fw, ch) or unload_activity(fw, ch)
-                   for ch in range(4) if sim.channel_head[ch] == head):
+        lanes = [sim.bmcu.fw_for(n) for n in sim.channel_head if sim.channel_head[n] == head]
+        if not any(load_activity(fw, ch) or unload_activity(fw, ch) for fw, ch in lanes):
             return False
         for command, line in sim.gcode.running:
             upper = line.upper()
@@ -243,10 +243,10 @@ class Idle(PhaseTrigger):
         if self.start is None:
             self.start = sim.world.now
         from bmcu_core import protocol as P
-        fw = sim.bmcu.fw
-        busy = fw.op is not None or any(m in (
+        busy = any(fw.op is not None or any(m in (
             P.MOTION_SEND_OUT, P.MOTION_BEFORE_ON_USE, P.MOTION_PULL_BACK,
             P.MOTION_BEFORE_PULL_BACK) for m in fw.motion)
+            for fw in sim.bmcu.firmware.values())
         return sim.world.now - self.start >= self.after and not busy
 
 
@@ -525,18 +525,19 @@ class BmcuDisconnect(Fault):
     """The USB link goes down; ``duration`` is how long (seconds) until it returns."""
     name = 'bmcu_disconnect'
 
-    def __init__(self, duration=5.0):
+    def __init__(self, duration=5.0, device='bmcu0'):
         self.duration = duration          # None: down until the user replugs (clear_fault)
+        self.device = device
 
     def apply(self, sim):
-        sim.bmcu.helper.set_link(False)
+        sim.bmcu.helpers[self.device].set_link(False)
         if self.duration is not None:
             sim.reactor.register_callback(
-                lambda now: sim.bmcu.helper.set_link(True),
+                lambda now: sim.bmcu.helpers[self.device].set_link(True),
                 sim.reactor.monotonic() + self.duration)
 
     def clear(self, sim):
-        sim.bmcu.helper.set_link(True)
+        sim.bmcu.helpers[self.device].set_link(True)
 
 
 class Restart(Fault):
@@ -563,19 +564,21 @@ class HelperExit(Fault):
     ``restart_after`` seconds later; ``None`` means only ``clear`` (the user) does."""
     name = 'helper_exit'
 
-    def __init__(self, restart_after=None):
+    def __init__(self, restart_after=None, device='bmcu0'):
         self.restart_after = restart_after
+        self.device = device
 
     def apply(self, sim):
-        sim.bmcu.helper.exit()
+        sim.bmcu.helpers[self.device].exit()
         if self.restart_after is not None:
             sim.reactor.register_callback(
-                lambda now: sim.bmcu.helper.restart(),
+                lambda now: sim.bmcu.helpers[self.device].restart(),
                 sim.reactor.monotonic() + self.restart_after)
 
     def clear(self, sim):
-        if not sim.bmcu.helper.running:
-            sim.bmcu.helper.restart()
+        helper = sim.bmcu.helpers[self.device]
+        if not helper.running:
+            helper.restart()
 
 
 class HelperStuck(Fault):

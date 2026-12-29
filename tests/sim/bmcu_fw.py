@@ -14,6 +14,13 @@ import struct
 from bmcu_core import protocol as P
 
 UID = bytes(bytearray(range(1, 13)))
+
+
+def uid_for(unit):
+    """Hardware UID of BMCU number ``unit`` (0 = ``UID``)."""
+    return bytes(bytearray([1 + unit])) + UID[1:]
+
+
 PROTO = P.PROTO_VERSION
 CAPS = P.CAP_CHANNEL_RETRACT | P.CAP_LOAD_PRESSURE_PCT | P.CAP_LED_PREVIEW | \
     P.CAP_LED_FILAMENT_PREVIEW

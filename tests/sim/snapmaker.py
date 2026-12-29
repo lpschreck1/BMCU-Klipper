@@ -464,7 +464,8 @@ class SnapmakerMacros(object):
         reg('G4', lambda gcmd: self.spend(gcmd.get_float('P', 0.0) / 1000.0))
         for head in range(4):
             reg('T%d' % head, self.cmd_Tn)
-            reg('PARK_EXTRUDER%d' % head, lambda gcmd, h=head: self.park(h))
+            # kinematics/extruder.py: PARK_<extruder name>, so no number for head 0
+            reg('PARK_EXTRUDER%s' % (head or ''), lambda gcmd, h=head: self.park(h))
         for tool in range(4, 32):
             # [gcode_macro T4..T31]: SWITCH_OF_EXTENDED_EXTRUDER INDEX=n picks the
             # physical head from extruder_map_table

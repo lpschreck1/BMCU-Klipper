@@ -6,6 +6,7 @@ mini evaluator for the Orca placeholders that file uses. ``change_filament_gcode
 script block; it is translated by hand in ``tool_change_gcode`` (``# MODEL:``) and
 ``test_sim_print.ProfileDriftTest`` checks the profile still contains the lines it emits.
 """
+import ast
 import json
 import os
 import re
@@ -82,21 +83,38 @@ def _fmt(value):
     return str(value)
 
 
-def start_gcode(tools, initial, materials, colors, temps, bed='Textured PEI Plate'):
+def panel_start_gcode(template, tool_count):
+    """The start G-code the panel generates for ``tool_count`` tools. Its function is
+    taken out of web/bmcu_panel_server.py, which needs Linux-only modules to import."""
+    path = os.path.join(_support.ROOT, 'web', 'bmcu_panel_server.py')
+    with open(path, encoding='utf-8') as stream:
+        tree = ast.parse(stream.read())
+    tree.body = [node for node in tree.body
+                 if getattr(node, 'name', '') == '_orca_start_code']
+    names = {}
+    exec(compile(tree, path, 'exec'), names)
+    return names['_orca_start_code'](template, tool_count)
+
+
+def start_gcode(tools, initial, materials, colors, temps, bed='Textured PEI Plate',
+                tool_count=8):
     profile = load_profile()
-    used = [i in tools for i in range(8)]
+    template = profile['machine_start_gcode']
+    if tool_count != 8:                 # the shipped profile is the one-BMCU one
+        template = panel_start_gcode(template, tool_count)
+    used = [i in tools for i in range(tool_count)]
     ctx = {
         'is_extruder_used': used,
-        'filament_type': [materials.get(i, 'PLA') for i in range(8)],
-        'filament_colour': ['#%s' % colors.get(i, 'FFFFFF') for i in range(8)],
+        'filament_type': [materials.get(i, 'PLA') for i in range(tool_count)],
+        'filament_colour': ['#%s' % colors.get(i, 'FFFFFF') for i in range(tool_count)],
         'initial_extruder': initial,
-        'nozzle_temperature': [temps.get(i, 220) for i in range(8)],
-        'nozzle_temperature_initial_layer': [temps.get(i, 220) for i in range(8)],
+        'nozzle_temperature': [temps.get(i, 220) for i in range(tool_count)],
+        'nozzle_temperature_initial_layer': [temps.get(i, 220) for i in range(tool_count)],
         'bed_temperature_initial_layer_single': 60,
         'curr_bed_type': bed,
         'total_layer_count': 3,
     }
-    return render(profile['machine_start_gcode'], ctx)
+    return render(template, ctx)
 
 
 def end_gcode():
@@ -126,7 +144,7 @@ def tool_change_gcode(previous, nxt, initial, layer, temps, first_layer_temps,
 
 
 def build(plan, materials=None, colors=None, temps=None, extrude_per_segment=5,
-          tower_mm=48.0):
+          tower_mm=48.0, tool_count=8):
     """``plan`` is a list of layers, each a list of tools printed in that layer, e.g.
     ``[[0], [4, 6], [3]]``. Returns the G-code text."""
     materials = dict(materials or {})
@@ -134,12 +152,12 @@ def build(plan, materials=None, colors=None, temps=None, extrude_per_segment=5,
     temps = dict(temps or {})
     tools = sorted(set(t for layer in plan for t in layer))
     initial = plan[0][0]
-    temps = {t: temps.get(t, 220) for t in range(8)}
+    temps = {t: temps.get(t, 220) for t in range(tool_count)}
     first = dict((t, temps[t] + 5) for t in temps)
-    out = ['; nozzle_temperature = %s' % ','.join(str(temps[t]) for t in range(8)),
+    out = ['; nozzle_temperature = %s' % ','.join(str(temps[t]) for t in range(tool_count)),
            '; nozzle_temperature_initial_layer = %s' %
-           ','.join(str(first[t]) for t in range(8)),
-           start_gcode(tools, initial, materials, colors, temps)]
+           ','.join(str(first[t]) for t in range(tool_count)),
+           start_gcode(tools, initial, materials, colors, temps, tool_count=tool_count)]
     previous = initial
     first_segment = True
     for layer_index, layer_tools in enumerate(plan):

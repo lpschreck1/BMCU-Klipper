@@ -52,9 +52,21 @@ class Stub(object):
 
 
 class Sim(object):
-    def __init__(self, bmcu=True, state_dir=None):
+    # Heads fed by BMCU channels: channels 1-2 -> Head 3, 3-4 -> Head 4
+    CHANNEL_HEADS = (2, 2, 3, 3)
+    MAX_BMCUS = 7
+
+    def __init__(self, bmcu=True, state_dir=None, channel_heads=None):
         # bmcu: True = real manager + fake BMCU, 'manager' = manager with no BMCU, False = stock only
+        # channel_heads: the head index of every channel, four per BMCU, for 1-7 BMCUs (the
+        # manager's limit: T4-T31). In the world, the test helpers and the faults a channel
+        # is numbered through all units: 0-27, bmcu1's first channel is 4 (tool T8).
         self.bmcu_mode = bmcu
+        heads = tuple(channel_heads or self.CHANNEL_HEADS)
+        assert len(heads) % 4 == 0 and 1 <= len(heads) // 4 <= self.MAX_BMCUS, heads
+        self.channel_head = dict(enumerate(heads))
+        self.bmcu_count = len(heads) // 4
+        self.port_units = list(range(self.bmcu_count))   # port index -> BMCU unit
         self.reactor = SimReactor()
         self.world = W.World()
         self.tmp = state_dir or tempfile.mkdtemp(prefix='bmcu-sim-')
@@ -104,8 +116,6 @@ class Sim(object):
         for head in range(4):
             world.add_head(head)
             world.add_source(head, 'stock%d' % head, 'stock')
-        # BMCU channels 0,1 -> head 2 (T4,T5); channels 2,3 -> head 3 (T6,T7)
-        self.channel_head = {0: 2, 1: 2, 2: 3, 3: 3}
         for channel, head in self.channel_head.items():
             world.add_source(head, 'bmcu%d' % channel, 'bmcu')
 
@@ -190,36 +200,41 @@ class Sim(object):
         from bmcu_core import endpoints as E
         self.run_gcode('BMCU_APPLY_PRESET PRESET=snapmaker_u1')
         if preload_clear:
-            for head in (2, 3):     # heads that share a tube between stock and BMCU
+            for head in sorted(set(self.channel_head.values())):     # heads that share a tube between stock and BMCU
                 self.run_gcode('BMCU_SET_ENDPOINT NAME=u1_head%d SNAP_PRELOAD_CLEAR=1' % head)
         head = self.world.heads[2]
         full = (1500.0 + head.shared + head.sensor_to_gears + head.gears_to_nozzle + 60.0)
-        for channel in range(4):
+        for channel in self.channel_head:
             self.run_gcode(
-                'BMCU_SET_FILAMENT DEVICE=bmcu0 CHANNEL=%d UNLOAD_RETRACT_MM=%d '
-                'AUTOLOAD_MM=1200' % (channel, min(2000, int(full))))
+                'BMCU_SET_FILAMENT %s UNLOAD_RETRACT_MM=%d '
+                'AUTOLOAD_MM=1200' % (self.channel_args(channel), min(2000, int(full))))
         if not early_park and self.manager is not None:
             profile = E.u1_tip_profile_defaults()
             profile['movements'] = E.u1_tip_snapmaker_movement_defaults()
             self.manager.state.data['u1_tip_profiles'] = {'default': profile}
         for channel, head in self.channel_head.items():
-            self.run_gcode('BMCU_SET_OUTPUT DEVICE=bmcu0 CHANNEL=%d ENDPOINT=u1_head%d'
-                           % (channel, head))
+            self.run_gcode('BMCU_SET_OUTPUT %s ENDPOINT=u1_head%d'
+                           % (self.channel_args(channel), head))
+
+    @staticmethod
+    def channel_args(channel):
+        """``DEVICE=bmcu1 CHANNEL=2`` for channel 6."""
+        return 'DEVICE=bmcu%d CHANNEL=%d' % divmod(channel, 4)
 
     COLORS = {'red': 'FF0000', 'black': '101010', 'white': 'FFFFFF', 'blue': '0000FF',
               'green': '00AA00', 'yellow': 'FFFF00'}
 
     def load_spools(self, spools):
-        """``{tool: 'PLA red'}``: T0-T3 are stock spools in that head's feeder, T4-T7
-        are BMCU channels 1-4. Sets the material and colour the plan will check."""
+        """``{tool: 'PLA red'}``: T0-T3 are stock spools in that head's feeder, T4 and up
+        are BMCU channels. Sets the material and colour the plan will check."""
         for tool, text in sorted(spools.items()):
             material, _, color = text.partition(' ')
             if tool >= 4:
                 channel = tool - 4
                 self.insert_bmcu(channel)
                 self.run_gcode(
-                    'BMCU_SET_FILAMENT DEVICE=bmcu0 CHANNEL=%d MATERIAL=%s COLOR=%s' %
-                    (channel, material, self.COLORS.get(color, 'FFFFFF')))
+                    'BMCU_SET_FILAMENT %s MATERIAL=%s COLOR=%s' %
+                    (self.channel_args(channel), material, self.COLORS.get(color, 'FFFFFF')))
             else:
                 self.insert_stock(tool)
                 self.print_task_config.set_head(tool, ftype=material)
@@ -230,26 +245,26 @@ class Sim(object):
         the filament itself stays where it is, except that the router will not change a
         channel that is not EMPTY, so the user first pulls every BMCU filament out and
         confirms the channel empty."""
-        for channel in range(4):
+        for channel in self.channel_head:
             source = self.world.sources['bmcu%d' % channel]
             if source.tip is not None and source.tip > 0:
                 self.world.pull(source, source.tip)
             if source.present:        # the spool is still on the channel: PARKED
-                self.run_gcode('BMCU_ROUTE_CONFIRM DEVICE=bmcu0 CHANNEL=%d STATE=PARKED'
-                               % channel)
+                self.run_gcode('BMCU_ROUTE_CONFIRM %s STATE=PARKED'
+                               % self.channel_args(channel))
         self.setup_u1()
         for tool, text in sorted(spools.items()):
             if tool >= 4:
                 material, _, color = text.partition(' ')
-                self.run_gcode('BMCU_SET_FILAMENT DEVICE=bmcu0 CHANNEL=%d MATERIAL=%s COLOR=%s'
-                               % (tool - 4, material, self.COLORS.get(color, 'FFFFFF')))
+                self.run_gcode('BMCU_SET_FILAMENT %s MATERIAL=%s COLOR=%s'
+                               % (self.channel_args(tool - 4), material, self.COLORS.get(color, 'FFFFFF')))
         self.settle(5.0)
 
     def insert_bmcu(self, channel, **kwargs):
         """The user puts a spool on a BMCU channel."""
         self.world.insert('bmcu%d' % channel, **kwargs)
         if self.bmcu is not None:
-            self.bmcu.fw.send_status(0)
+            self.bmcu.firmware['bmcu%d' % (channel // 4)].send_status(0)
 
     # -- printing ---------------------------------------------------------------
     def slice(self, plan, materials=None, colors=None, **kwargs):
@@ -260,6 +275,7 @@ class Sim(object):
         materials = dict(materials or {})
         for tool in tools:
             materials.setdefault(tool, 'PLA')
+        kwargs.setdefault('tool_count', 4 + max(1, self.bmcu_count) * 4)
         text = gcode_gen.build(plan, materials, colors, **kwargs)
         path = os.path.join(self.tmp, 'print.gcode')
         with open(path, 'w') as stream:
@@ -496,9 +512,12 @@ class Sim(object):
             rig.pending_writes[:] = []
             with_device, values = rig.with_device, rig.config_values
             if with_device and kind == 'klipper':
-                keep = (rig.fw, rig.helper)
+                keep = [(rig.firmware[name], rig.helpers[name])
+                        for name in sorted(rig.firmware)]
             elif with_device:
-                routes = list(rig.fw.route_state)
+                # flash belongs to the unit, not to the port it was plugged into
+                routes = {rig.unit_of(name): list(rig.firmware[name].route_state)
+                          for name in rig.firmware}
             rig.stop()
         # throw the old machine away; its greenlets are killed (not resumed) by the
         # collector while nothing can move
@@ -587,6 +606,12 @@ class Sim(object):
             shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+def channel_number(sim, device, channel):
+    """The world's number (0-3 on the first BMCU, 4-7 on the second) of a channel in
+    ``get_status()``."""
+    return sim.bmcu.unit_of(device['name']) * 4 + channel['channel']
+
+
 class Result(object):
     def __init__(self, state, message):
         self.state = state
@@ -622,7 +647,8 @@ class User(object):
             for channel in device['channels']:
                 if not channel['uncertain']:
                     continue
-                source = sim.world.sources['bmcu%d' % channel['channel']]
+                number = channel_number(sim, device, channel)
+                source = sim.world.sources['bmcu%d' % number]
                 if source.past(source.sensor_p):
                     # filament in the head: the user feeds it down to the nozzle by hand
                     if not source.past(source.nozzle_p - 2.0):
@@ -639,7 +665,7 @@ class User(object):
                     state = 'PARKED'
                 sim.run_gcode('BMCU_ROUTE_CONFIRM DEVICE=%s CHANNEL=%d STATE=%s' % (
                     device['name'], channel['channel'], state))
-                confirmed.append((channel['channel'], state))
+                confirmed.append((number, state))
         return confirmed
 
     def clear_fault(self):

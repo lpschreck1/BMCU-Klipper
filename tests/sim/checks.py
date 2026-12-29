@@ -17,10 +17,12 @@ import re
 
 from bmcu_core import protocol as P
 
+from .runner import channel_number
+
 MAX_RESUMES = 3
 DRY_TOLERANCE_MM = 1.0
 NAMES_WHAT_TO_DO = re.compile(
-    r'(head \d|extruder\[?\d|\bT\d\b|channel \d|u1_head\d|bmcu\d?|filament|resume|clear)',
+    r'(head \d|extruder\[?\d|\bT\d+\b|channel \d|u1_head\d|bmcu\d?|filament|resume|clear)',
     re.I)
 
 
@@ -104,16 +106,17 @@ def view_problems(sim):
     status = sim.manager.get_status()
     for device in status['devices']:
         for channel in device['channels']:
-            source = sim.world.sources.get('bmcu%d' % channel['channel'])
+            number = channel_number(sim, device, channel)
+            source = sim.world.sources.get('bmcu%d' % number)
             if source is None:
                 continue
             route = channel['route_state']
             if route == P.ROUTE_LOADED and not source.past(source.gears_p):
                 problems.append('BMCU says channel %d is loaded, but its tip is at %r' %
-                                (channel['channel'], source.tip))
+                                (number, source.tip))
             if route == P.ROUTE_EMPTY and source.past(source.sensor_p):
                 problems.append('BMCU says channel %d is empty, but its tip is in the head '
-                                '(%r)' % (channel['channel'], source.tip))
+                                '(%r)' % (number, source.tip))
     return problems
 
 

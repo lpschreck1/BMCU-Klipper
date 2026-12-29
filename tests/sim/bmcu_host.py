@@ -458,6 +458,7 @@ class BmcuRig(object):
     """Everything the tests need to reach the BMCU side."""
 
     def __init__(self, sim, config_values=None, with_device=True, keep=None, routes=None):
+        # ``keep`` and ``routes`` hold one entry per BMCU
         self.sim = sim
         self.with_device = with_device
         self.config_values = config_values
@@ -495,21 +496,29 @@ class BmcuRig(object):
                     lambda reactor, **kwargs: FakeWriter(reactor, self, **kwargs))
         if self.with_device:
             from . import bmcu_fw
-            # the helper's socket for one device named bmcu0
-            sock_path = '%s/%s.sock' % (self.socket_dir, 'bmcu0')
-            if self.keep is not None:
-                fw, helper = self.keep
-                fw.rebind(sim)
-                helper.rebind(bus)
-            else:
-                fw = bmcu_fw.FakeFirmware(sim, routes=self.routes)
-                helper = FakeHelper(bus, 'bmcu0', fw)
-            bus.helpers[sock_path] = helper
-            self.firmware['bmcu0'] = fw
-            self.helpers['bmcu0'] = helper
+            for index in range(sim.bmcu_count):
+                # one helper socket per device: bmcu0, bmcu1, ...
+                name = 'bmcu%d' % index
+                sock_path = '%s/%s.sock' % (self.socket_dir, name)
+                if self.keep is not None:
+                    fw, helper = self.keep[index]
+                    fw.rebind(sim)
+                    helper.rebind(bus)
+                else:
+                    unit = sim.port_units[index]     # which BMCU is plugged in here
+                    fw = bmcu_fw.FakeFirmware(
+                        sim, uid=bmcu_fw.uid_for(unit),
+                        channels={ch: 'bmcu%d' % (unit * 4 + ch) for ch in range(4)},
+                        routes=self.routes[unit] if self.routes is not None else None)
+                    helper = FakeHelper(bus, name, fw)
+                bus.helpers[sock_path] = helper
+                self.firmware[name] = fw
+                self.helpers[name] = helper
         values = {
             'transport_socket_dir': self.socket_dir,
-            'devices': 'bmcu0,/dev/ttyBMCU0' if self.with_device else '',
+            'devices': chr(10).join(
+                'bmcu%d,/dev/ttyBMCU%d' % (index, index)
+                for index in range(sim.bmcu_count)) if self.with_device else '',
             'state_file': sim.tmp + '/bmcu_state.json',
             'u1_planner_timeout': 5.0,
         }
@@ -527,6 +536,18 @@ class BmcuRig(object):
             shutil.rmtree(self.socket_dir, ignore_errors=True)
         except Exception:
             pass
+
+    def unit_of(self, name):
+        """Which BMCU (0, 1, ...) is plugged in as device ``name``."""
+        return int(self.firmware[name].channel_sources[0][len('bmcu'):]) // 4
+
+    def fw_for(self, number):
+        """``(firmware, channel)`` of a channel numbered through all units."""
+        for fw in self.firmware.values():
+            for channel, source in fw.channel_sources.items():
+                if source == 'bmcu%d' % number:
+                    return fw, channel
+        raise KeyError(number)
 
     @property
     def fw(self):
