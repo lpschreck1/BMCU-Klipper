@@ -4022,6 +4022,20 @@ class SnapmakerU1Endpoint(Endpoint):
             self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
 
     U1_TIP_CLEAR_MM = 30.0    # this far back the tip is out of the melt zone
+    U1_TIP_OUT_OF_GEARS_MM = 70.0   # this far back the Head's gears have let go of it
+    U1_RELEASED_ASSIST_MM = 20.0    # then pull this much more at most (F43)
+    _formed_tip_end_mm = None       # where the last attached tip recipe left the tip
+
+    @staticmethod
+    def _tip_end_after(script):
+        """Where the recipe's relative E moves leave the tip; 0 is at the nozzle, and
+        what is pushed further leaves it as purge."""
+        tip = 0.0
+        for line in str(script or '').splitlines():
+            match = re.match(r'\s*G[01]\s[^;]*?E(-?[0-9.]+)', line, re.I)
+            if match:
+                tip = min(0.0, tip + float(match.group(1)))
+        return tip
 
     @classmethod
     def _tip_clear_at_marker(cls, operations, marker_index):
@@ -4035,6 +4049,7 @@ class SnapmakerU1Endpoint(Endpoint):
 
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
+        self._formed_tip_end_mm = None
         if not self._native_hotend_sequences_enabled():
             return super(SnapmakerU1Endpoint, self).cut_or_form_tip(material)
         context = self._filament_context(material, temperature_profile)
@@ -4129,6 +4144,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 combined, _variant = render_u1_tip_movements(
                     profile, render_values)
                 self._run(combined)
+                self._formed_tip_end_mm = self._tip_end_after(combined)
 
                 self._drop_tip_blob_after_tip_forming(filament_clear=True)
         finally:
@@ -5092,6 +5108,13 @@ class SnapmakerU1Endpoint(Endpoint):
         limit = _coerce_finite_float(maximum_mm)
         if limit is None or limit < 0.0 or limit > 500.0:
             raise EndpointError('U1 toolhead unload assist must be 0..500 mm')
+        tip_end, self._formed_tip_end_mm = self._formed_tip_end_mm, None
+        if (self.delegates_long_unload_to_feeder() and tip_end is not None and
+                tip_end <= -self.U1_TIP_OUT_OF_GEARS_MM):
+            # The tip is out of the gears but may still be at the sensor. They only
+            # slip on it then: 120 mm of that took 21 s in 8 of 189 unloads and never
+            # cleared the sensor. BMCU pulls the filament back next anyway.
+            limit = min(limit, self.U1_RELEASED_ASSIST_MM)
         sensor_before = self.settled_entry_sensor()
 
         if self.delegates_long_unload_to_feeder() and limit <= 0.0:
@@ -5147,6 +5170,10 @@ class SnapmakerU1Endpoint(Endpoint):
             if sensor_after is None:
                 raise EndpointError(
                     'U1 toolhead filament sensor became unavailable during unload')
+        logging.info(
+            'BMCU Snapmaker Head %d pulled %.1f mm with its gears after the tip; '
+            'sensor %s', self._head() + 1, moved,
+            'clear' if sensor_after is False else 'still sees filament')
 
         delegated = self.delegates_long_unload_to_feeder()
         if sensor_after is not False and not delegated:
