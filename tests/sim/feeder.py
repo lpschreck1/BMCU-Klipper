@@ -60,6 +60,7 @@ class RunoutHelper(object):
         self.head = head
         self.filament_present = False
         self.sensor_enabled = True
+        self.config = {'enable': True}      # SET_FILAMENT_SENSOR, saved or not
         self.runout_pending = False
         self.runout_events = 0
 

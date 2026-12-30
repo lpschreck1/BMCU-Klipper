@@ -4045,8 +4045,70 @@ class SnapmakerU1Endpoint(Endpoint):
                 tip = min(0.0, tip + float(operation['distance']))
         return tip <= -cls.U1_TIP_CLEAR_MM
 
+    # Snapmaker calls it a runout when a Head's switch opens and its extruder then moves
+    # forward. A tip recipe pushes forward again after a pull, so a tip that leaves the
+    # switch early paused the print (F45). The Head whose tip is being formed is not
+    # watched meanwhile; its switch is still read, and the other Heads stay watched.
+    U1_RUNOUT_MUTE_LIMIT_S = 300.0
+    _runout_mute = None
+
+    def _mute_runout_for_tip(self):
+        self._unmute_runout_after_tip()
+        sensor = self.printer.lookup_object(
+            'filament_motion_sensor e%d_filament' % self._head(), None)
+        helper = getattr(sensor, 'runout_helper', None)
+        if not bool(getattr(helper, 'sensor_enabled', False)):
+            return                      # no such sensor, or the user turned it off
+        # The attribute, not SET_FILAMENT_SENSOR: nothing is saved, and it can be turned
+        # on again while another G-code command is running.
+        mute = self._runout_mute = (sensor, helper)
+        helper.sensor_enabled = False
+        reactor = self.manager.reactor
+
+        def expired(_eventtime):
+            if self._runout_mute is mute:
+                logging.warning(
+                    'BMCU turned the Head %d runout check on again after %.0f s',
+                    self._head() + 1, self.U1_RUNOUT_MUTE_LIMIT_S)
+                self._unmute_runout_after_tip()
+        reactor.register_callback(
+            expired, reactor.monotonic() + self.U1_RUNOUT_MUTE_LIMIT_S)
+
+    def _unmute_runout_after_tip(self):
+        mute, self._runout_mute = self._runout_mute, None
+        if mute is None:
+            return
+        sensor, helper = mute
+        try:
+            # Its count of forward motion since the switch opened belongs to the recipe.
+            timer = getattr(sensor, '_extruder_pos_update_timer', None)
+            if (timer is not None and
+                    not bool(getattr(sensor, 'runout_buttun_state', True))):
+                self.manager.reactor.update_timer(
+                    timer, self.manager.reactor.NEVER)
+                helper.filament_present = False
+        finally:
+            # SET_FILAMENT_SENSOR ENABLE=0 in the meantime is kept
+            config = getattr(helper, 'config', None)
+            helper.sensor_enabled = bool(
+                config.get('enable', True) if isinstance(config, dict) else True)
+
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
+        if not self._native_hotend_sequences_enabled():
+            return self._cut_or_form_tip(
+                material, temperature_profile, tip_profile, park_at_marker)
+        self._mute_runout_for_tip()
+        try:
+            return self._cut_or_form_tip(
+                material, temperature_profile, tip_profile, park_at_marker)
+        finally:
+            if self._parked_tip_tail_ticket is None:
+                self._unmute_runout_after_tip()
+            # else the rest of the recipe is running: wait_parked_tip_tail does it
+
+    def _cut_or_form_tip(self, material='', temperature_profile=None,
+                         tip_profile=None, park_at_marker=False):
         self._formed_tip_end_mm = None
         if not self._native_hotend_sequences_enabled():
             return super(SnapmakerU1Endpoint, self).cut_or_form_tip(material)
@@ -5047,7 +5109,10 @@ class SnapmakerU1Endpoint(Endpoint):
             self.manager.reactor.pause(
                 self.manager.reactor.monotonic() + poll_interval)
         try:
-            self._restore_parked_tip_tail_lane(ticket)
+            try:
+                self._restore_parked_tip_tail_lane(ticket)
+            finally:
+                self._unmute_runout_after_tip()
         except Exception as exc:
             ticket['lane_fault'] = str(exc)
             logging.exception(

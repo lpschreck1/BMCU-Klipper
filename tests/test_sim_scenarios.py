@@ -151,8 +151,11 @@ class Incident11PulledBackBeforeTheHeadTest(unittest.TestCase):
         self.assertEqual(sim.world.consistent(), [])
 
     def test_without_the_check_tip_forming_trips_the_stock_runout(self):
+        # since F45 the runout check is off while a tip is formed, so that goes too
         with mock.patch.object(M.BMCUManager, '_u1_bmcu_filament_short_of_head',
-                               lambda self, endpoint, device, channel: False):
+                               lambda self, endpoint, device, channel: False), \
+                mock.patch.object(E.SnapmakerU1Endpoint, '_mute_runout_for_tip',
+                                  lambda self: None):
             sim = self.second_print()
             state = sim.run_until_stopped()
         self.assertEqual(state, 'paused')

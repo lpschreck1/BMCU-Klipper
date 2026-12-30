@@ -160,6 +160,12 @@ def verify(sim, settle=20.0):
     for extruder in sim.extruders:
         if extruder.extruder_stepper.stepper.detached:
             problems.append('%s is still in the background tip lane' % extruder.name)
+    # every Head is watched for a runout again (F45), unless the user turned that off
+    for head, sensor in sim.sensors.items():
+        helper = sensor.runout_helper
+        if helper.sensor_enabled != helper.config['enable']:
+            problems.append('the runout sensor of head %d was left %s' % (
+                head, 'on' if helper.sensor_enabled else 'off'))
     # 4. nothing printed dry
     for index, dry in sim.dry_mm().items():
         if dry > DRY_TOLERANCE_MM:

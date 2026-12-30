@@ -9,7 +9,7 @@ from unittest import mock
 import _support  # noqa: F401
 from bmcu_core import endpoints as E
 from bmcu_core import protocol as P
-from sim import checks, faults as F
+from sim import checks, faults as F, feeder
 from sim.klipper import CommandError
 from sim.runner import Sim
 
@@ -176,6 +176,122 @@ class BackgroundTipTest(unittest.TestCase):
             with self.subTest(plan=plan):
                 self.run_print(plan=plan, spools={0: 'PLA white', **FOUR},
                                extrude_per_segment=1)
+
+
+class TipLeavesTheSensorEarlyTest(unittest.TestCase):
+    """F45 (issue 46 of the original project): the tip is past the Head's switch while its
+    recipe still pushes forward. Snapmaker took that for a runout and paused the print."""
+
+    def make(self, recipe, plan=PLAN):
+        sim = make_sim(self, plan=plan, early_park=False)
+        profile = copy.deepcopy(E.u1_tip_profile_defaults())
+        profile['movements']['rigid_standard'] = recipe
+        sim.manager.state.data['u1_tip_profiles'] = {'default': profile}
+        for head in sim.world.heads.values():
+            head.sensor_lag_mm = 0.5            # detection_length in the U1's printer.cfg
+        since = {}
+        real_tip = E.SnapmakerU1Endpoint.cut_or_form_tip
+        real_switch = feeder.MotionSensor.physical
+        real_pull = sim.manager._start_delegated_u1_pullback_locked
+
+        def tip(endpoint, *args, **kwargs):
+            since[endpoint._head()] = sim.world.now + 8.0
+            return real_tip(endpoint, *args, **kwargs)
+
+        def switch(sensor):
+            return real_switch(sensor) and sim.world.now < since.get(sensor.head, 1e9)
+
+        def pull(device, endpoint, *args, **kwargs):
+            result = real_pull(device, endpoint, *args, **kwargs)
+            since.pop(endpoint._head(), None)
+            return result
+        for patch in (mock.patch.object(E.SnapmakerU1Endpoint, 'cut_or_form_tip', tip),
+                      mock.patch.object(feeder.MotionSensor, 'physical', switch),
+                      mock.patch.object(sim.manager,
+                                        '_start_delegated_u1_pullback_locked', pull)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return sim
+
+    RECIPES = (ORIGINAL_RIGID,                                          # Head parked
+               E.u1_tip_snapmaker_movement_defaults()['rigid_standard'])    # attached
+
+    def test_no_runout_pause(self):
+        for recipe in self.RECIPES:
+            with self.subTest(recipe=recipe[:20]):
+                sim = self.make(recipe)
+                self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+                self.assertEqual([s.runout_helper.runout_events
+                                  for s in sim.sensors.values()], [0] * 4)
+                self.assertEqual(checks.verify(sim), [])
+            self.doCleanups()
+
+    def test_without_the_fix_it_pauses(self):
+        for recipe in self.RECIPES:
+            with self.subTest(recipe=recipe[:20]), mock.patch.object(
+                    E.SnapmakerU1Endpoint, '_mute_runout_for_tip', lambda endpoint: None):
+                sim = self.make(recipe)
+                self.assertEqual(sim.run_print(), 'paused')
+                self.assertIn('runout', sim.print_stats.message)
+            self.doCleanups()
+
+    def test_a_runout_on_the_other_head_still_pauses(self):
+        # Head 4 is loaded already, so it prints while Head 3 finishes its tip
+        sim = make_sim(self, plan=[[4, 6], [4, 6], [6], [6], [5]])
+
+        class SwitchOpens(F.Fault):
+            name = 'the printing Head runs out'
+            muted = None
+
+            def apply(self, sim):
+                self.muted = [h for h, s in sim.sensors.items()
+                              if not s.runout_helper.sensor_enabled]
+                sim.world.heads[3].sensor_lag_mm = 0.5
+                sim.world.heads[3].sensor_stuck = False
+        fault = SwitchOpens()
+        sim.inject(TipTail(2), fault)
+        self.assertEqual(sim.run_print(), 'paused')
+        self.assertEqual(fault.muted, [2])
+        self.assertIn('e3_filament runout', sim.print_stats.message)
+
+    def test_off_stays_off(self):
+        """Turned off by the user before the swap, or while the tip is being formed."""
+        for early in (True, False):
+            with self.subTest(before=early):
+                sim = make_sim(self)
+
+                class TurnOff(F.Fault):
+                    name = 'SET_FILAMENT_SENSOR ENABLE=0'
+
+                    def apply(self, sim):
+                        helper = sim.sensors[2].runout_helper
+                        helper.sensor_enabled = helper.config['enable'] = False
+                if early:
+                    TurnOff().apply(sim)
+                else:
+                    sim.inject(TipTail(2), TurnOff())
+                self.assertEqual(sim.run_print(), 'complete', sim.print_stats.message)
+                self.assertFalse(sim.sensors[2].runout_helper.sensor_enabled)
+                self.assertEqual(checks.verify(sim), [])
+
+    def test_on_again_after_an_error_in_the_recipe_and_after_the_limit(self):
+        sim = make_sim(self)
+        endpoint = [e for e in sim.manager.endpoints.values()
+                    if e.driver == 'snapmaker_u1' and e._head() == 2][0]
+        helper = sim.sensors[2].runout_helper
+
+        def fails(*_args, **_kwargs):
+            self.assertFalse(helper.sensor_enabled)
+            raise E.EndpointError('tip')
+        with mock.patch.object(E.SnapmakerU1Endpoint, '_cut_or_form_tip', fails):
+            with self.assertRaises(E.EndpointError):
+                endpoint.cut_or_form_tip('PLA')
+        self.assertTrue(helper.sensor_enabled)
+        endpoint._mute_runout_for_tip()
+        sim.settle(endpoint.U1_RUNOUT_MUTE_LIMIT_S - 5.0)
+        self.assertFalse(helper.sensor_enabled)
+        sim.settle(10.0)
+        self.assertTrue(helper.sensor_enabled)
 
 
 class FaultsDuringTheTailTest(unittest.TestCase):
