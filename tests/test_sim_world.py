@@ -104,6 +104,22 @@ class PathTest(unittest.TestCase):
         back, _ = world.gear_move(2, -15.0)
         self.assertAlmostEqual(bmcu.encoder_mm - before, 25.0)
 
+    def test_a_retract_and_back_leaves_the_encoder_where_it_was(self):
+        """The way back to the nozzle was counted twice, so many tool changes looked like
+        filament fed next to the Head (a false U1_OVERFEED)."""
+        world, _stock, bmcu = head_with_two_sources()
+        world.heads[2].heater.temp = 220.0
+        world.heads[2].heater.target = 220.0
+        bmcu.tip = bmcu.nozzle_p
+        before = bmcu.encoder_mm
+        for _ in range(10):
+            world.gear_move(2, -1.5)
+            world.gear_move(2, 1.5)
+        self.assertAlmostEqual(bmcu.encoder_mm, before)
+        world.gear_move(2, -1.5)
+        world.gear_move(2, 4.0)                 # 1.5 back to the nozzle, 2.5 printed
+        self.assertAlmostEqual(bmcu.encoder_mm - before, 2.5)
+
     def test_cold_extrusion_refused(self):
         world, _, bmcu = head_with_two_sources()
         world.insert(bmcu)

@@ -360,10 +360,12 @@ class World(object):
             if flow:
                 # the filament keeps being consumed at the nozzle: the plastic leaves, the
                 # spool and the encoder behind it still move
-                source.encoder_mm += flow
-                self._take_buffer_slack(source, flow)
-                source.spool_mm = max(0.0, source.spool_mm - flow)
-                moved += flow
+                # (``step``, the way back to the nozzle after a retract, is counted already)
+                fed = max(0.0, flow - step)
+                source.encoder_mm += fed
+                self._take_buffer_slack(source, fed)
+                source.spool_mm = max(0.0, source.spool_mm - fed)
+                moved += fed
             item.extruded_mm += flow
             if step + 1e-9 < remaining and not at_nozzle:
                 source.stalled = True
