@@ -205,7 +205,13 @@ class F18UncertainAfterCancelTest(unittest.TestCase):
 class Incident3FlushRetractTest(unittest.TestCase):
     """T6->T3 on head 4: BMCU's tip shaping and pullback leave printing_e_pos at about
     -67.5 mm, so Snapmaker's flush would retract the new stock filament that far and the
-    next layer prints dry (item 4a). At most 5 mm may be retracted."""
+    next layer prints dry (item 4a). At most 5 mm may be retracted. The 120 mm assist, which
+    recipes that end in the gears still get, is what makes it that large (F43)."""
+
+    def setUp(self):
+        patch = mock.patch.object(E.SnapmakerU1Endpoint, 'U1_RELEASED_ASSIST_MM', 120.0)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def flush_retracts(self, sim):
         return [float(l.split('=')[1]) for l in sim.macros.log if l.startswith('FLUSH retract=')]

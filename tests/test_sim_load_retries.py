@@ -261,6 +261,56 @@ class DefaultTipRecipeTest(unittest.TestCase):
             self.assertEqual(tip, -70.0, key)
 
 
+class ReleasedTipIsNotPulledForLongTest(unittest.TestCase):
+    """F43: with the tip already out of the gears but still at the Head sensor, the
+    gears slipped on it for 120 mm (21 s) before BMCU pulled the filament back."""
+
+    def unload(self):
+        sim = make_sim(self)
+        sim.toolhead.position[2] = 200.0
+        real = E.SnapmakerU1Endpoint.assist_unload
+        results = []
+        def assist(endpoint, *args, **kwargs):
+            results.append(real(endpoint, *args, **kwargs))
+            return results[-1]
+        with mock.patch.object(E.SnapmakerU1Endpoint, 'assist_unload', assist):
+            sim.run_gcode('BMCU_LOAD TOOL=5')
+            sim.run_gcode('BMCU_UNLOAD DEVICE=bmcu0 CHANNEL=1')
+        self.assertEqual(len(results), 1)
+        return sim, results[0]
+
+    def assert_unloaded(self, sim):
+        self.assertEqual(sim.world.consistent(), [])
+        self.assertFalse(sim.world.heads[2].sources and any(
+            s.past(s.sensor_p) for s in sim.world.heads[2].sources))
+
+    def test_a_short_pull_then_bmcu(self):
+        sim, result = self.unload()
+        self.assertTrue(result['sensor_before'])                # tip still at the sensor
+        self.assertLessEqual(result['moved_mm'], 20.0)
+        self.assert_unloaded(sim)
+
+    def test_negative_control_the_old_limit(self):
+        with mock.patch.object(E.SnapmakerU1Endpoint, 'U1_RELEASED_ASSIST_MM', 120.0):
+            sim, result = self.unload()
+        self.assertEqual(result['moved_mm'], 120.0)
+        self.assert_unloaded(sim)
+
+    def test_a_recipe_that_ends_in_the_gears_keeps_the_long_pull(self):
+        end = E.SnapmakerU1Endpoint._tip_end_after
+        self.assertEqual(end('M83\nG1 E20 F400\nG1 E-35 F3000\nG1 F900 E-5.5'), -40.5)
+        endpoint = [e for e in make_sim(self).manager.endpoints.values()
+                    if e.driver == 'snapmaker_u1' and e._head() == 2][0]
+        for tip_end, most in ((None, 120.0), (-40.5, 120.0), (-70.0, 20.0)):
+            pulled = []
+            endpoint._formed_tip_end_mm = tip_end
+            with mock.patch.multiple(endpoint, settled_entry_sensor=lambda: True,
+                                     extrude=lambda mm, feed: pulled.append(-mm)):
+                endpoint.assist_unload('PLA')
+            self.assertEqual(sum(pulled), most, tip_end)
+            self.assertIsNone(endpoint._formed_tip_end_mm)      # used once
+
+
 class SensorSettlesTest(unittest.TestCase):
     """The Head sensor has no clear reading for a moment while filament passes it
     (FINDINGS.md F39). An unload read it once and paused the print."""
