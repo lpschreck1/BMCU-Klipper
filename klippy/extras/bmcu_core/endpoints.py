@@ -89,8 +89,9 @@ def u1_tip_snapmaker_movement_defaults():
 
 def u1_tip_movement_defaults():
     defaults = u1_tip_snapmaker_movement_defaults()
-    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Not a cure for
-    # missed loads: those came from tips bending while parked (FINDINGS F36).
+    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Parking the Head
+    # during the slow 5 mm (after E-35 F3300) saves 13 s a swap, but left a thin bent
+    # string on a PLA tip that the gears then missed (FINDINGS F41).
     defaults['soft_standard'] = defaults['soft_standard'].replace(
         'G1 E5 F600\n', 'G1 E5 F600\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_fine'] = defaults['soft_fine'].replace(
@@ -100,6 +101,7 @@ def u1_tip_movement_defaults():
 def u1_load_gcode_default():
     # Purge handling as in Snapmaker's INNER_FLUSH_FILAMENT: 5 s at full fan, cut,
     # wipe, and the shake last, so what the wiper pulls loose does not stay on it.
+    # Shaken twice (F42): the macro moves to another spot on the edge each time.
     return (
         'MOVE_TO_DISCARD_FILAMENT_POSITION\n'
         'M204 S10000\n'
@@ -114,6 +116,7 @@ def u1_load_gcode_default():
         'G4 P5000\n'
         'INNER_CUTOFF_BASE_DISCARD\n'
         'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4\n'
+        'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'M400\n'
         'M107\n'
@@ -3981,8 +3984,9 @@ class SnapmakerU1Endpoint(Endpoint):
         """Cut and shake the purge off the nozzle. Shaken while soft it smears and
         stays, and builds up over the swaps, so with the filament already out of the
         nozzle (``filament_clear``) it first cools with the fan at full speed, as in
-        Snapmaker's own unload. With the filament still in there (early park, tip
-        not formed yet) it is not kept waiting in the heat."""
+        Snapmaker's own unload. It is shaken twice, as a scrap that stays on can fall on
+        the plate later (F42). With the filament still in there (a park marker before
+        the pull out of the melt) it is not kept waiting in the heat."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD',
@@ -4006,6 +4010,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 'INNER_CUTOFF_BASE_DISCARD\n'
                 'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2\n'
                 'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
+                'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
                 'G90\n'
                 'M400')
         finally:
@@ -4015,6 +4020,18 @@ class SnapmakerU1Endpoint(Endpoint):
             'BMCU Snapmaker Head %d cut, wiped and shook off the tip '
             'blob; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
             self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
+
+    U1_TIP_CLEAR_MM = 30.0    # this far back the tip is out of the melt zone
+
+    @classmethod
+    def _tip_clear_at_marker(cls, operations, marker_index):
+        """True if the moves before the park marker end with the filament out of the
+        melt. It starts at the nozzle; what is pushed further leaves it as purge."""
+        tip = 0.0
+        for operation in operations[:marker_index]:
+            if operation.get('kind') == 'move':
+                tip = min(0.0, tip + float(operation['distance']))
+        return tip <= -cls.U1_TIP_CLEAR_MM
 
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
@@ -4092,7 +4109,9 @@ class SnapmakerU1Endpoint(Endpoint):
                 try:
 
                     self.wait_background_tip_marker(parked_tail_ticket['id'])
-                    self._drop_tip_blob_after_tip_forming()
+                    self._drop_tip_blob_after_tip_forming(
+                        filament_clear=self._tip_clear_at_marker(
+                            full_tip_plan, marker_index))
                     self.park_selected_head_for_tip_retract()
                     parked = True
                     self.verify_parked_for_prestage()
