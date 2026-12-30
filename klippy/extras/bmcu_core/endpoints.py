@@ -89,8 +89,9 @@ def u1_tip_snapmaker_movement_defaults():
 
 def u1_tip_movement_defaults():
     defaults = u1_tip_snapmaker_movement_defaults()
-    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Not a cure for
-    # missed loads: those came from tips bending while parked (FINDINGS F36).
+    # Rigid: Snapmaker's own, complete, so without BMCU_PARK_HEAD. Parking the Head
+    # during the slow 5 mm (after E-35 F3300) saves 13 s a swap, but left a thin bent
+    # string on a PLA tip that the gears then missed (FINDINGS F41).
     defaults['soft_standard'] = defaults['soft_standard'].replace(
         'G1 E5 F600\n', 'G1 E5 F600\nBMCU_PARK_HEAD\n', 1)
     defaults['soft_fine'] = defaults['soft_fine'].replace(
@@ -100,6 +101,7 @@ def u1_tip_movement_defaults():
 def u1_load_gcode_default():
     # Purge handling as in Snapmaker's INNER_FLUSH_FILAMENT: 5 s at full fan, cut,
     # wipe, and the shake last, so what the wiper pulls loose does not stay on it.
+    # Shaken twice (F42): the macro moves to another spot on the edge each time.
     return (
         'MOVE_TO_DISCARD_FILAMENT_POSITION\n'
         'M204 S10000\n'
@@ -114,6 +116,7 @@ def u1_load_gcode_default():
         'G4 P5000\n'
         'INNER_CUTOFF_BASE_DISCARD\n'
         'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=4\n'
+        'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
         'M400\n'
         'M107\n'
@@ -3977,12 +3980,11 @@ class SnapmakerU1Endpoint(Endpoint):
 
     U1_BLOB_COOL_S = 5.0      # as Snapmaker's INNER_FILAMENT_UNLOAD
 
-    def _drop_tip_blob_after_tip_forming(self, filament_clear=False):
+    def _drop_tip_blob_after_tip_forming(self, cool=False):
         """Cut and shake the purge off the nozzle. Shaken while soft it smears and
-        stays, and builds up over the swaps, so with the filament already out of the
-        nozzle (``filament_clear``) it first cools with the fan at full speed, as in
-        Snapmaker's own unload. With the filament still in there (early park, tip
-        not formed yet) it is not kept waiting in the heat."""
+        stays, and builds up over the swaps, so with ``cool`` it first cools with the
+        fan at full speed, as in Snapmaker's own unload. It is shaken twice, as a scrap
+        that stays on can fall on the plate later (F42)."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD',
@@ -3994,7 +3996,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 'U1 tip-forming blob release requires printer command(s): %s' %
                 ', '.join(missing))
         previous_pwm = self._u1_part_cooling_fan_pwm()
-        cool_s = float(self.U1_BLOB_COOL_S) if filament_clear else 0.0
+        cool_s = float(self.U1_BLOB_COOL_S) if cool else 0.0
         cleanup_pwm = 255 if cool_s > 0.0 else max(previous_pwm, 178)
         fan_changed = cleanup_pwm != previous_pwm
         if fan_changed:
@@ -4006,6 +4008,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 'INNER_CUTOFF_BASE_DISCARD\n'
                 'INNER_ROUGHLY_CLEAN_NOZZLE_BASE_DISCARD ACTION=2\n'
                 'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
+                'INNER_DISCARD_FILAMENT_BASE_DISCARD\n'
                 'G90\n'
                 'M400')
         finally:
@@ -4016,8 +4019,97 @@ class SnapmakerU1Endpoint(Endpoint):
             'blob; part-cooling PWM %d -> %d -> %d, cooled %.1f s',
             self._head() + 1, previous_pwm, cleanup_pwm, previous_pwm, cool_s)
 
+    U1_TIP_CLEAR_MM = 30.0    # this far back the tip is out of the melt zone
+    U1_TIP_OUT_OF_GEARS_MM = 70.0   # this far back the Head's gears have let go of it
+    U1_RELEASED_ASSIST_MM = 20.0    # then pull this much more at most (F43)
+    _formed_tip_end_mm = None       # where the last attached tip recipe left the tip
+
+    @staticmethod
+    def _tip_end_after(script):
+        """Where the recipe's relative E moves leave the tip; 0 is at the nozzle, and
+        what is pushed further leaves it as purge."""
+        tip = 0.0
+        for line in str(script or '').splitlines():
+            match = re.match(r'\s*G[01]\s[^;]*?E(-?[0-9.]+)', line, re.I)
+            if match:
+                tip = min(0.0, tip + float(match.group(1)))
+        return tip
+
+    @classmethod
+    def _tip_clear_at_marker(cls, operations, marker_index):
+        """True if the moves before the park marker end with the filament out of the
+        melt. It starts at the nozzle; what is pushed further leaves it as purge."""
+        tip = 0.0
+        for operation in operations[:marker_index]:
+            if operation.get('kind') == 'move':
+                tip = min(0.0, tip + float(operation['distance']))
+        return tip <= -cls.U1_TIP_CLEAR_MM
+
+    # Snapmaker calls it a runout when a Head's switch opens and its extruder then moves
+    # forward. A tip recipe pushes forward again after a pull, so a tip that leaves the
+    # switch early paused the print (F45). The Head whose tip is being formed is not
+    # watched meanwhile; its switch is still read, and the other Heads stay watched.
+    U1_RUNOUT_MUTE_LIMIT_S = 300.0
+    _runout_mute = None
+
+    def _mute_runout_for_tip(self):
+        self._unmute_runout_after_tip()
+        sensor = self.printer.lookup_object(
+            'filament_motion_sensor e%d_filament' % self._head(), None)
+        helper = getattr(sensor, 'runout_helper', None)
+        if not bool(getattr(helper, 'sensor_enabled', False)):
+            return                      # no such sensor, or the user turned it off
+        # The attribute, not SET_FILAMENT_SENSOR: nothing is saved, and it can be turned
+        # on again while another G-code command is running.
+        mute = self._runout_mute = (sensor, helper)
+        helper.sensor_enabled = False
+        reactor = self.manager.reactor
+
+        def expired(_eventtime):
+            if self._runout_mute is mute:
+                logging.warning(
+                    'BMCU turned the Head %d runout check on again after %.0f s',
+                    self._head() + 1, self.U1_RUNOUT_MUTE_LIMIT_S)
+                self._unmute_runout_after_tip()
+        reactor.register_callback(
+            expired, reactor.monotonic() + self.U1_RUNOUT_MUTE_LIMIT_S)
+
+    def _unmute_runout_after_tip(self):
+        mute, self._runout_mute = self._runout_mute, None
+        if mute is None:
+            return
+        sensor, helper = mute
+        try:
+            # Its count of forward motion since the switch opened belongs to the recipe.
+            timer = getattr(sensor, '_extruder_pos_update_timer', None)
+            if (timer is not None and
+                    not bool(getattr(sensor, 'runout_buttun_state', True))):
+                self.manager.reactor.update_timer(
+                    timer, self.manager.reactor.NEVER)
+                helper.filament_present = False
+        finally:
+            # SET_FILAMENT_SENSOR ENABLE=0 in the meantime is kept
+            config = getattr(helper, 'config', None)
+            helper.sensor_enabled = bool(
+                config.get('enable', True) if isinstance(config, dict) else True)
+
     def cut_or_form_tip(self, material='', temperature_profile=None,
                         tip_profile=None, park_at_marker=False):
+        if not self._native_hotend_sequences_enabled():
+            return self._cut_or_form_tip(
+                material, temperature_profile, tip_profile, park_at_marker)
+        self._mute_runout_for_tip()
+        try:
+            return self._cut_or_form_tip(
+                material, temperature_profile, tip_profile, park_at_marker)
+        finally:
+            if self._parked_tip_tail_ticket is None:
+                self._unmute_runout_after_tip()
+            # else the rest of the recipe is running: wait_parked_tip_tail does it
+
+    def _cut_or_form_tip(self, material='', temperature_profile=None,
+                         tip_profile=None, park_at_marker=False):
+        self._formed_tip_end_mm = None
         if not self._native_hotend_sequences_enabled():
             return super(SnapmakerU1Endpoint, self).cut_or_form_tip(material)
         context = self._filament_context(material, temperature_profile)
@@ -4092,7 +4184,11 @@ class SnapmakerU1Endpoint(Endpoint):
                 try:
 
                     self.wait_background_tip_marker(parked_tail_ticket['id'])
-                    self._drop_tip_blob_after_tip_forming()
+                    self._drop_tip_blob_after_tip_forming(
+                        # Rigid: also with a marker in the melt (F44). The queued
+                        # moves go on meanwhile, so the filament does not wait there.
+                        cool=not context['soft'] or self._tip_clear_at_marker(
+                            full_tip_plan, marker_index))
                     self.park_selected_head_for_tip_retract()
                     parked = True
                     self.verify_parked_for_prestage()
@@ -4110,8 +4206,9 @@ class SnapmakerU1Endpoint(Endpoint):
                 combined, _variant = render_u1_tip_movements(
                     profile, render_values)
                 self._run(combined)
+                self._formed_tip_end_mm = self._tip_end_after(combined)
 
-                self._drop_tip_blob_after_tip_forming(filament_clear=True)
+                self._drop_tip_blob_after_tip_forming(cool=True)
         finally:
 
             if parked_tail_ticket is None:
@@ -5012,7 +5109,10 @@ class SnapmakerU1Endpoint(Endpoint):
             self.manager.reactor.pause(
                 self.manager.reactor.monotonic() + poll_interval)
         try:
-            self._restore_parked_tip_tail_lane(ticket)
+            try:
+                self._restore_parked_tip_tail_lane(ticket)
+            finally:
+                self._unmute_runout_after_tip()
         except Exception as exc:
             ticket['lane_fault'] = str(exc)
             logging.exception(
@@ -5073,6 +5173,13 @@ class SnapmakerU1Endpoint(Endpoint):
         limit = _coerce_finite_float(maximum_mm)
         if limit is None or limit < 0.0 or limit > 500.0:
             raise EndpointError('U1 toolhead unload assist must be 0..500 mm')
+        tip_end, self._formed_tip_end_mm = self._formed_tip_end_mm, None
+        if (self.delegates_long_unload_to_feeder() and tip_end is not None and
+                tip_end <= -self.U1_TIP_OUT_OF_GEARS_MM):
+            # The tip is out of the gears but may still be at the sensor. They only
+            # slip on it then: 120 mm of that took 21 s in 8 of 189 unloads and never
+            # cleared the sensor. BMCU pulls the filament back next anyway.
+            limit = min(limit, self.U1_RELEASED_ASSIST_MM)
         sensor_before = self.settled_entry_sensor()
 
         if self.delegates_long_unload_to_feeder() and limit <= 0.0:
@@ -5128,6 +5235,10 @@ class SnapmakerU1Endpoint(Endpoint):
             if sensor_after is None:
                 raise EndpointError(
                     'U1 toolhead filament sensor became unavailable during unload')
+        logging.info(
+            'BMCU Snapmaker Head %d pulled %.1f mm with its gears after the tip; '
+            'sensor %s', self._head() + 1, moved,
+            'clear' if sensor_after is False else 'still sees filament')
 
         delegated = self.delegates_long_unload_to_feeder()
         if sensor_after is not False and not delegated:
