@@ -3980,13 +3980,11 @@ class SnapmakerU1Endpoint(Endpoint):
 
     U1_BLOB_COOL_S = 5.0      # as Snapmaker's INNER_FILAMENT_UNLOAD
 
-    def _drop_tip_blob_after_tip_forming(self, filament_clear=False):
+    def _drop_tip_blob_after_tip_forming(self, cool=False):
         """Cut and shake the purge off the nozzle. Shaken while soft it smears and
-        stays, and builds up over the swaps, so with the filament already out of the
-        nozzle (``filament_clear``) it first cools with the fan at full speed, as in
-        Snapmaker's own unload. It is shaken twice, as a scrap that stays on can fall on
-        the plate later (F42). With the filament still in there (a park marker before
-        the pull out of the melt) it is not kept waiting in the heat."""
+        stays, and builds up over the swaps, so with ``cool`` it first cools with the
+        fan at full speed, as in Snapmaker's own unload. It is shaken twice, as a scrap
+        that stays on can fall on the plate later (F42)."""
         required = (
             'INNER_CUTOFF_BASE_DISCARD',
             'INNER_DISCARD_FILAMENT_BASE_DISCARD',
@@ -3998,7 +3996,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 'U1 tip-forming blob release requires printer command(s): %s' %
                 ', '.join(missing))
         previous_pwm = self._u1_part_cooling_fan_pwm()
-        cool_s = float(self.U1_BLOB_COOL_S) if filament_clear else 0.0
+        cool_s = float(self.U1_BLOB_COOL_S) if cool else 0.0
         cleanup_pwm = 255 if cool_s > 0.0 else max(previous_pwm, 178)
         fan_changed = cleanup_pwm != previous_pwm
         if fan_changed:
@@ -4125,7 +4123,9 @@ class SnapmakerU1Endpoint(Endpoint):
 
                     self.wait_background_tip_marker(parked_tail_ticket['id'])
                     self._drop_tip_blob_after_tip_forming(
-                        filament_clear=self._tip_clear_at_marker(
+                        # Rigid: also with a marker in the melt (F44). The queued
+                        # moves go on meanwhile, so the filament does not wait there.
+                        cool=not context['soft'] or self._tip_clear_at_marker(
                             full_tip_plan, marker_index))
                     self.park_selected_head_for_tip_retract()
                     parked = True
@@ -4146,7 +4146,7 @@ class SnapmakerU1Endpoint(Endpoint):
                 self._run(combined)
                 self._formed_tip_end_mm = self._tip_end_after(combined)
 
-                self._drop_tip_blob_after_tip_forming(filament_clear=True)
+                self._drop_tip_blob_after_tip_forming(cool=True)
         finally:
 
             if parked_tail_ticket is None:

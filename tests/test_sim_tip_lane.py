@@ -15,6 +15,11 @@ from sim.runner import Sim
 
 FOUR = {4: 'PLA grey', 5: 'PLA black', 6: 'PLA green', 7: 'PLA lime'}
 PLAN = [[4], [6], [5], [7], [4], [6]]
+# jarczakpawel/BMCU-Klipper a121552, u1_tip_movement_defaults
+ORIGINAL_RIGID = (
+    'BMCU_TEMP OFFSET=-10\nG1 E30 F600\nBMCU_PARK_HEAD\nG1 E-15 F1800\nG1 E-22 F2400\n'
+    'G1 E-6.2 F1200\nG1 E-3.2 F720\nG1 E20 F600\nG1 E-20 F470\nG1 E46.4 F1740\n'
+    'G1 E-46.4 F2400\nG1 E20 F340\nG1 E-20 F210\nG1 E-21.1 F2700')
 
 
 def make_sim(test, plan=PLAN, spools=FOUR, early_park=True, **kwargs):
@@ -96,9 +101,9 @@ class BackgroundTipTest(unittest.TestCase):
             tips.append((number, round(source.nozzle_p - source.tip, 3)))
             return real_start(device, endpoint, channel, context, **kw)
 
-        def drop(endpoint, filament_clear=False):
+        def drop(endpoint, cool=False):
             before = sim.world.now
-            real_drop(endpoint, filament_clear=filament_clear)
+            real_drop(endpoint, cool=cool)
             cooled.append(round(sim.world.now - before, 1))
         with mock.patch.object(sim.manager, '_start_delegated_u1_pullback_locked', start), \
                 mock.patch.object(E.SnapmakerU1Endpoint, '_drop_tip_blob_after_tip_forming',
@@ -151,6 +156,18 @@ class BackgroundTipTest(unittest.TestCase):
             spools=spools, materials={tool: 'TPU' for tool in FOUR})
         self.check_tips(tips)
         self.assertLess(min(cooled), 1.0)
+
+    def test_a_rigid_purge_cools_with_the_marker_in_the_melt_too(self):
+        """F44: the original project's recipe parks right after the purge. Shaken off
+        at once, that left scraps on the plate (real printer, 2026-12-30)."""
+        profile = copy.deepcopy(E.u1_tip_profile_defaults())
+        profile['movements']['rigid_standard'] = ORIGINAL_RIGID
+        self.assertFalse(E.SnapmakerU1Endpoint._tip_clear_at_marker(
+            *RecipeTest.plan(self, 0, profile=profile)))
+        with mock.patch.object(Sim, 'early_park_profile', staticmethod(lambda: profile)):
+            _took, tips, cooled = self.run_print()
+        self.assertGreaterEqual(min(cooled), 5.0)
+        self.assertGreaterEqual(min(mm for _channel, mm in tips), 65.0)
 
     def test_back_to_the_same_head_at_once(self):
         """Head 4 has a few mm to print, so Head 3 is wanted again while its old
