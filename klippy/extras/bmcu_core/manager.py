@@ -18525,6 +18525,31 @@ class BMCUManager(object):
             return float(coordinate)
         return float(value[index])
 
+    # Before the print-end lift (F46). Snapmaker's PRINT_END retracts too, but
+    # BMCU's unload lifts first, straight up from the last printed line.
+    U1_END_RETRACT_MM = 5.0
+    U1_END_HOP_MM = 1.0
+    U1_END_SIDESTEP_MM = 10.0
+
+    def _u1_terminal_string_break(self, toolhead, homed, current_x, lift):
+        """G-code that stops the melt from being drawn into a string by the lift."""
+        lines = []
+        try:
+            hot = bool(toolhead.get_extruder().get_status(
+                self.reactor.monotonic()).get('can_extrude'))
+        except Exception:
+            logging.exception('BMCU print end: no active extruder to retract')
+            hot = False
+        if hot:
+            lines += ['M83', 'G1 E-%.1f F2100' % self.U1_END_RETRACT_MM]
+        if ('x' in homed and lift >= 2.0 * self.U1_END_HOP_MM and
+                math.isfinite(current_x)):
+            # toward the middle of the plate, so it is always inside the limits
+            step = self.U1_END_SIDESTEP_MM * (1 if current_x < 135.0 else -1)
+            lines += ['G91', 'G0 Z%.1f F2000' % self.U1_END_HOP_MM,
+                      'G0 X%.1f F12000' % step]
+        return lines
+
     def _u1_safe_terminal_lift(self):
 
         toolhead = self.printer.lookup_object('toolhead', None)
@@ -18561,8 +18586,11 @@ class BMCUManager(object):
         self.gcode.run_script_from_command(
             'SAVE_GCODE_STATE NAME=BMCU_SNAP_TERMINAL_LIFT')
         try:
-            self.gcode.run_script_from_command(
-                'G90\nG0 Z%.3f F2000\nM400' % target_z)
+            lines = self._u1_terminal_string_break(
+                toolhead, homed, self._coord_value(position, 'x', 0),
+                target_z - current_z)
+            self.gcode.run_script_from_command('\n'.join(
+                lines + ['G90', 'G0 Z%.3f F2000' % target_z, 'M400']))
         finally:
             self.gcode.run_script_from_command(
                 'RESTORE_GCODE_STATE NAME=BMCU_SNAP_TERMINAL_LIFT MOVE=0')
